@@ -27,6 +27,7 @@ use std::{
 
 use catalog::{find_gguf, sibling_projector, Catalog, ModelEntry, ModelSettings};
 use lu_core::code::{self, Pointer};
+use lu_core::project;
 use lu_core::loop_guard::ToolLoopMode;
 use lu_core::{
     ansf::AnsfStore,
@@ -66,6 +67,8 @@ struct Base {
     control: AnsfStore,
     /// DX: diagnostics and benchmark records, exports in <data>/dx.
     dx: DxStore,
+    /// Build, test and run commands the user set for projects.
+    overrides: project::Overrides,
 }
 const CONTROL: &str = "c-00000000000000000000000000000001";
 
@@ -88,6 +91,7 @@ impl Base {
             source: bundle_dir().map(|d| EngineSource::with_bundle(&d)).unwrap_or_else(EngineSource::github),
             control,
             dx: DxStore::open(data)?,
+            overrides: project::Overrides::open(&data.join("projects.sqlite"))?,
             data: data.to_path_buf(),
         })
     }
@@ -579,6 +583,9 @@ fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, mode
     // unattended yet, so a stuck turn pauses for the user (D7).
     config.tool_loop = ToolLoopMode::from_setting(switch_on(base, "loop_guard_tools"), false);
     config.token_loop = switch_on(base, "loop_guard_tokens");
+    // The project in the work folder, detected fresh each turn (a project
+    // the model made in the last turn is seen in this one).
+    config.project = project::summary(&project_profile_of(base, &workspace));
     // Pause and ask: the user has APPROVAL_SECONDS to answer, or the turn ends.
     let approve_chat = chat.to_owned();
     let approve_cancel = cancel.clone();
@@ -1227,6 +1234,42 @@ fn code_point(handle: AppHandle, app: State<App>, chat: Option<String>, path: St
     Ok(json!({"label": label}))
 }
 
+// ---------------------------------------------------------------- commands: projects
+
+/// Detect a folder's project, with the user's own commands applied.
+fn project_profile_of(base: &Base, root: &Path) -> project::Profile {
+    let mut p = project::detect(root, &|tool| Some(lu_core::environment::find_on_path(tool).is_some()));
+    let _ = base.overrides.apply(&mut p);
+    p
+}
+
+/// What Lu detected in a folder (the work folder by default).
+#[tauri::command]
+fn project_profile(app: State<App>, dir: Option<String>) -> R<Value> {
+    let root = dir.map(PathBuf::from).unwrap_or_else(|| app.base.workspace());
+    let p = project_profile_of(app.base, &root);
+    Ok(json!({
+        "root": p.root.to_string_lossy(),
+        "notes": p.notes,
+        "summary": project::summary(&p),
+        "components": p.components.iter().map(|c| json!({
+            "language": c.language, "folder": c.folder, "tool": c.tool, "markers": c.markers, "pin": c.pin,
+            "prepare": c.prepare, "build": c.build, "test": c.test, "run": c.run, "needs": c.needs, "tool_found": c.tool_found,
+            "tests": c.tests_in_source, "confidence": c.confidence.as_str(), "reasons": c.reasons, "flags": c.flags,
+            "overridden": c.overridden, "alternatives": c.alternatives,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+/// The user sets (or clears, with an empty value) one of a component's
+/// commands. Their command wins over detection, for Lu and the model.
+#[tauri::command]
+fn project_set(app: State<App>, root: String, folder: String, language: String, field: String, value: Option<String>) -> R<()> {
+    let value = value.filter(|v| !v.trim().is_empty());
+    app.base.instruction(&format!("Set the {field} command for {language} in {root}/{folder} to {}", value.as_deref().unwrap_or("Lu's detected default")))?;
+    app.base.overrides.set(Path::new(&root), &folder, &language, &field, value.as_deref())
+}
+
 // ---------------------------------------------------------------- commands: DX
 
 fn finding_json(f: &Finding) -> Value {
@@ -1371,7 +1414,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             library, new_chat, rename_chat, delete_chat, new_folder, rename_folder, delete_folder, move_chat, search_chats, chat_messages, trash, restore_chat, erase_chat, send_message, chat_live, stop_chat, answer_approval,
             model_status, load_model, unload_model, models, save_model_settings, rename_model, remove_model, delete_model, import_model, scan_models,
-            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
+            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, project_profile, project_set, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
         ])
         .run(tauri::generate_context!())
         .expect("Lu failed to start");

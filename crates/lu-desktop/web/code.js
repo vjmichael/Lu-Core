@@ -1,4 +1,4 @@
-import { call, on, el, $, toast, confirmBox, applyTheme } from "./common.js";
+import { call, on, el, $, toast, confirmBox, promptBox, applyTheme } from "./common.js";
 import { highlighter } from "./vendor/shiki/shiki.js";
 
 // Lu IDE phase 1. Read only: Lu writes the code, you watch and point.
@@ -51,6 +51,7 @@ async function listDir(dir, into, depth) {
 
 async function showRoot(dir) {
   state.dir = dir;
+  drawProject();
   const tree = $("#tree");
   tree.textContent = "";
   const r = await listDir(dir, tree, 0);
@@ -199,6 +200,48 @@ function drawOutline() {
   }
 }
 
+// ---------------------------------------------------------------- project
+
+// What Lu detected in the folder on the left: the model gets the same, in
+// short, with every message. Your own commands win.
+async function drawProject() {
+  const box = $("#project");
+  box.textContent = "";
+  let p;
+  try { p = await call("project_profile", { dir: state.dir || null }); } catch (e) { box.append(el("div", { class: "faint", text: String(e) })); return; }
+  const head = el("div", { class: "code-time-head" }, el("b", { text: "Project" }), el("span", { class: "faint", title: p.root, text: p.root }));
+  head.append(el("button", { class: "btn ghost code-cp-one", style: "align-self:flex-start;margin-top:4px", title: "Look at the folder again", onclick: drawProject }, "Detect again"));
+  box.append(head);
+  const list = el("div", { class: "code-project-list" });
+  box.append(list);
+  for (const n of p.notes) list.append(el("div", { class: "muted code-empty", text: n.charAt(0).toUpperCase() + n.slice(1) + "." }));
+  for (const c of p.components) {
+    const card = el("div", { class: "code-cp" });
+    card.append(el("div", { class: "code-cp-q" }, el("b", { text: c.language }), c.folder ? ` in ${c.folder}` : "", c.tool ? ` · ${c.tool}` : ""));
+    card.append(el("div", { class: "faint", style: "font-size:12px;margin-bottom:4px", text: [`Confidence ${c.confidence.toLowerCase()}`, c.pin ? `version ${c.pin}` : null, c.tests == null ? null : c.tests ? `about ${c.tests} test${c.tests === 1 ? "" : "s"} in the source` : "no tests found"].filter(Boolean).join(" · ") }));
+    if (!c.flags.includes("unsupported language")) {
+      for (const [field, label] of [["prepare", "Prepare"], ["build", "Build"], ["test", "Test"], ["run", "Run"]]) {
+        const v = c[field];
+        const mine = c.overridden.includes(field);
+        if (!v && !mine && field !== "test") continue;
+        const cmd = el("div", { class: "code-cmd-v", text: v || "—" });
+        card.append(el("div", { class: "code-cmd" }, el("div", { class: "code-cp-f" },
+          el("span", { class: "faint", style: "flex:1", text: label + (mine ? " (yours)" : "") }),
+          mine ? el("button", { class: "btn ghost code-cp-one", title: "You set this command. Go back to what Lu detected.", onclick: async () => { try { await call("project_set", { root: p.root, folder: c.folder, language: c.language, field, value: null }); drawProject(); } catch (e) { toast(String(e)); } } }, "Use Lu's") : null,
+          el("button", { class: "btn ghost code-cp-one", title: `Change the ${label.toLowerCase()} command`, onclick: async () => {
+            const nv = await promptBox(`${label} command`, v, "The command to use", "Save");
+            if (nv === null || nv === undefined) return;
+            try { await call("project_set", { root: p.root, folder: c.folder, language: c.language, field, value: nv }); drawProject(); } catch (e) { toast(String(e)); }
+          } }, "Change")), cmd));
+      }
+    }
+    const warn = { "toolchain missing": `${c.needs} is not installed on this PC`, ambiguous: `also found: ${c.alternatives.join(", ")}`, "env not prepared": "environment not prepared yet", "unsupported language": "Lu has no recipe for this language yet" };
+    const notes = c.flags.filter((f) => warn[f]).map((f) => warn[f]);
+    if (notes.length) card.append(el("div", { class: "faint", style: "font-size:12px;margin-top:4px", text: notes.join(" · ") }));
+    list.append(card);
+  }
+}
+
 // ---------------------------------------------------------------- checkpoints
 
 async function drawTimeline() {
@@ -265,6 +308,7 @@ on("chat-event", (ev) => {
   if (ev.chat !== state.chat) return;
   if (ev.type === "file" && $("#follow").checked) openFile(ev.path, ev.changed ? "Lu just wrote this" : "Lu is reading this");
   if (ev.type === "finished" || (ev.type === "file" && ev.changed)) drawTimeline();
+  if (ev.type === "finished") drawProject();
 });
 window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme);
 window.addEventListener("storage", (e) => { if (e.key === "lu-theme") applyTheme(); });

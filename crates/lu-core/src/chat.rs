@@ -94,6 +94,9 @@ pub struct ChatConfig {
     pub context_tokens: u32,
     /// Tool-call loop protection (Settings switch and task override).
     pub tool_loop: ToolLoopMode,
+    /// The project profile (see `project::summary`), sent with the
+    /// environment facts each turn; empty for none.
+    pub project: String,
     /// Token loop protection: cut a reply (or its thinking) that repeats
     /// itself. The Settings switch; on by default.
     pub token_loop: bool,
@@ -114,6 +117,7 @@ impl ChatConfig {
             reasoning: None,
             images: Vec::new(),
             context_tokens: 16_384,
+            project: String::new(),
             tool_loop: ToolLoopMode::Pause,
             token_loop: true,
         }
@@ -363,6 +367,10 @@ impl<'a> ChatLoop<'a> {
         if !block.text.is_empty() {
             system.push_str("\n\n");
             system.push_str(&block.text);
+        }
+        if !self.config.project.is_empty() {
+            system.push_str("\n\n");
+            system.push_str(&self.config.project);
         }
         let mut messages = vec![ChatMessage::new("system", system)];
         // Oldest first, ending with the message just saved.
