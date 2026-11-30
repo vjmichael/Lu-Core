@@ -58,6 +58,8 @@ pub enum ChatEvent {
     /// An action is waiting for the user's approval. `folder` is set when
     /// the action was outside the folders Lu may work in.
     Held { what: String, reason: String, folder: Option<String> },
+    /// The model read or wrote this file (the code view follows it).
+    FileTouched { path: String, changed: bool },
     /// The loop guard saw the turn looking stuck and told the model to try
     /// something else (unattended mode: the turn goes on).
     LoopNotice { reason: String },
@@ -567,6 +569,11 @@ impl<'a> ChatLoop<'a> {
             Err(ToolFailure::Error(e)) => (false, format!("error: {e}")),
         };
         on_event(ChatEvent::ActionFinished { tool: call.name.clone(), ok, what });
+        if ok && matches!(call.name.as_str(), "read_file" | "write_file") {
+            if let Some(p) = args.get("path").and_then(Value::as_str) {
+                on_event(ChatEvent::FileTouched { path: self.resolve(p).to_string_lossy().into_owned(), changed: call.name == "write_file" });
+            }
+        }
         (text, end)
     }
 

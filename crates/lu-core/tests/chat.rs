@@ -98,6 +98,8 @@ fn tool_calls_run_through_lus_own_tools() {
     assert_eq!(out.actions, 1);
     assert!(events.iter().any(|e| matches!(e, ChatEvent::ActionStarted { what, .. } if what == "Writing notes.txt")));
     assert!(events.iter().any(|e| matches!(e, ChatEvent::ActionFinished { ok: true, .. })));
+    // The code view follows the file the model wrote.
+    assert!(events.iter().any(|e| matches!(e, ChatEvent::FileTouched { path, changed: true } if path.ends_with("notes.txt"))));
 
     let cmd = if cfg!(windows) { "Write-Output lu-ok" } else { "echo lu-ok" };
     let out = chat.turn(&mut e, &format!(r#"TOOL:run_command:{{"command":"{cmd}"}}"#), &mut |_| {}).unwrap();

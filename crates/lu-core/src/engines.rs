@@ -1405,6 +1405,15 @@ impl LlamaServer {
         }
     }
 
+    /// Whether the server on `port` is this engine: it accepts Lu's key.
+    fn owns(&self, port: u16, key: &str) -> bool {
+        match self.agent.get(&format!("http://127.0.0.1:{port}/v1/models")).header("Authorization", &format!("Bearer {key}")).call() {
+            Ok(_) => true,
+            Err(ureq::Error::StatusCode(code)) => code != 401 && code != 403,
+            Err(_) => false,
+        }
+    }
+
     fn start(&mut self, model: &str) -> Result<(), EngineError> {
         let variant = self.build.variant;
         let fail = |why: String| EngineError::LoadFailed { variant, why };
@@ -1412,51 +1421,65 @@ impl LlamaServer {
             return Err(fail(format!("{model} is not a file")));
         }
         fs::create_dir_all(&self.log_dir)?;
-        let port = free_port()?;
-        let key = random_key();
-        let log = self.log_dir.join(format!("llama-server-{}-{port}.log", variant.as_str()));
-        let log_file = File::create(&log)?;
-        let layers = self.settings.gpu_layers.unwrap_or(if variant.uses_gpu() { 999 } else { 0 });
-        let mut cmd = Command::new(&self.build.server);
-        cmd.arg("--model").arg(model);
-        cmd.args(["--host", "127.0.0.1", "--port", &port.to_string(), "--api-key", &key]);
-        cmd.args(["--ctx-size", &self.settings.context.to_string(), "--n-gpu-layers", &layers.to_string(), "--parallel", "1", "--no-webui", "--jinja"]);
-        // Fully on the GPU: do not keep a mapped copy of the file in RAM too.
-        if variant.uses_gpu() && self.settings.gpu_layers.is_none() {
-            // b12651 replaced --no-mmap with --load-mode.
-            cmd.args(["--load-mode", "none"]);
-        }
-        if let Some(t) = self.settings.threads {
-            cmd.args(["--threads", &t.to_string()]);
-        }
-        if let Some(p) = &self.settings.projector {
-            cmd.arg("--mmproj").arg(p);
-        }
-        if let Some(dir) = self.build.server.parent() {
-            cmd.current_dir(dir);
-        }
-        add_lib_dirs(&mut cmd, &self.settings.lib_dirs);
-        cmd.stdin(Stdio::null()).stdout(Stdio::from(log_file.try_clone()?)).stderr(Stdio::from(log_file));
-        let used_before = gpu_used_mib();
-        let started = Instant::now();
-        let (mut child, tree) = ProcessTree::spawn(cmd).map_err(|e| fail(format!("{} does not start: {e}", self.build.server.display())))?;
-        let health = format!("http://127.0.0.1:{port}/health");
-        loop {
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(fail(format!("the engine exited ({status}) while loading: {}", tail(&log, 3))));
+        let mut attempt = 0u32;
+        let (port, key, log, child, tree, started, used_before, layers) = 'attempt: loop {
+            attempt += 1;
+            let attempt = attempt - 1;
+            let port = free_port()?;
+            let key = random_key();
+            let log = self.log_dir.join(format!("llama-server-{}-{port}.log", variant.as_str()));
+            let log_file = File::create(&log)?;
+            let layers = self.settings.gpu_layers.unwrap_or(if variant.uses_gpu() { 999 } else { 0 });
+            let mut cmd = Command::new(&self.build.server);
+            cmd.arg("--model").arg(model);
+            cmd.args(["--host", "127.0.0.1", "--port", &port.to_string(), "--api-key", &key]);
+            cmd.args(["--ctx-size", &self.settings.context.to_string(), "--n-gpu-layers", &layers.to_string(), "--parallel", "1", "--no-webui", "--jinja"]);
+            // Fully on the GPU: do not keep a mapped copy of the file in RAM too.
+            if variant.uses_gpu() && self.settings.gpu_layers.is_none() {
+                // b12651 replaced --no-mmap with --load-mode.
+                cmd.args(["--load-mode", "none"]);
             }
-            if let Ok(resp) = self.agent.get(&health).call() {
-                if resp.status().as_u16() == 200 {
-                    break;
+            if let Some(t) = self.settings.threads {
+                cmd.args(["--threads", &t.to_string()]);
+            }
+            if let Some(p) = &self.settings.projector {
+                cmd.arg("--mmproj").arg(p);
+            }
+            if let Some(dir) = self.build.server.parent() {
+                cmd.current_dir(dir);
+            }
+            add_lib_dirs(&mut cmd, &self.settings.lib_dirs);
+            cmd.stdin(Stdio::null()).stdout(Stdio::from(log_file.try_clone()?)).stderr(Stdio::from(log_file));
+            let used_before = gpu_used_mib();
+            let started = Instant::now();
+            let (mut child, tree) = ProcessTree::spawn(cmd).map_err(|e| fail(format!("{} does not start: {e}", self.build.server.display())))?;
+            let health = format!("http://127.0.0.1:{port}/health");
+            loop {
+                if let Ok(Some(status)) = child.try_wait() {
+                    // Another program took the port first: try a new one.
+                    let text = fs::read_to_string(&log).unwrap_or_default().to_ascii_lowercase();
+                    if attempt < 2 && (text.contains("bind") || text.contains("address already in use") || text.contains("addrinuse")) {
+                        continue 'attempt;
+                    }
+                    return Err(fail(format!("the engine exited ({status}) while loading: {}", tail(&log, 3))));
                 }
+                // Ready, and ours: only Lu's engine knows the key. Another
+                // program's server on the port is never used.
+                if let Ok(resp) = self.agent.get(&health).call() {
+                    if resp.status().as_u16() == 200 && self.owns(port, &key) {
+                        break;
+                    }
+                }
+                if started.elapsed() > self.settings.load_timeout {
+                    tree.kill();
+                    let _ = child.wait();
+                    return Err(fail(format!("not ready after {} s: {}", self.settings.load_timeout.as_secs(), tail(&log, 3))));
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
-            if started.elapsed() > self.settings.load_timeout {
-                tree.kill();
-                let _ = child.wait();
-                return Err(fail(format!("not ready after {} s: {}", self.settings.load_timeout.as_secs(), tail(&log, 3))));
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+            break (port, key, log, child, tree, started, used_before, layers);
+        };
+        let mut child = child;
         let loaded_ms = started.elapsed().as_millis() as u64;
         // A GPU backend must really have put the model on the GPU. llama.cpp
         // quietly runs on the CPU when it cannot use the GPU; that is a
