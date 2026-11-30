@@ -305,15 +305,38 @@ fn a_long_turn_is_shortened_to_fit_the_context() {
     for i in 0..20 {
         m.push(ChatMessage::new(if i % 2 == 0 { "user" } else { "assistant" }, "old history ".repeat(200)));
     }
-    let history_end = m.len();
+    let mut history_end = m.len();
     m.push(ChatMessage::new("user", "the new question"));
     for _ in 0..6 {
         m.push(ChatMessage::new("tool", "page text ".repeat(3000)));
     }
-    fit_context(&mut m, history_end, 4000);
+    fit_context(&mut m, &mut history_end, 4000);
     let tokens: usize = m.iter().map(|x| x.content.len() / 3 + 8).sum();
     assert!(tokens <= 4000, "{tokens}");
     assert_eq!(m[0].content, "sys", "the system message stays");
     assert!(m.iter().any(|x| x.content == "the new question"), "the user's question stays");
     assert!(m.iter().filter(|x| x.role == "tool").all(|x| x.content.contains("shortened by Lu")), "tool output shortened");
+}
+
+/// The chat loop fits the context before every model reply. Earlier rounds
+/// must not shift the cut onto the user's message (the engine then answered
+/// 500 "No user query found in messages").
+#[test]
+fn fitting_every_round_keeps_the_users_message() {
+    use lu_core::{chat::fit_context, engines::ChatMessage};
+    let mut m = vec![ChatMessage::new("system", "sys")];
+    for i in 0..20 {
+        m.push(ChatMessage::new(if i % 2 == 0 { "user" } else { "assistant" }, "old history ".repeat(200)));
+    }
+    let mut history_end = m.len();
+    m.push(ChatMessage::new("user", "the new question"));
+    for _ in 0..8 {
+        m.push(ChatMessage::new("assistant", "calling a tool"));
+        m.push(ChatMessage::new("tool", "page text ".repeat(3000)));
+        fit_context(&mut m, &mut history_end, 4000);
+        assert_eq!(m[history_end].content, "the new question", "history_end still points at the user's message");
+        assert!(m.iter().any(|x| x.role == "user" && x.content == "the new question"));
+        assert!(history_end == 1 || m[1].role == "user", "kept history starts with a user message");
+    }
+    assert_eq!(m.iter().filter(|x| x.content == "calling a tool").count(), 8, "this turn's steps are all kept");
 }

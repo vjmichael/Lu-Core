@@ -251,8 +251,9 @@ fn tool_tokens(tools: &[ToolSpec]) -> u32 {
 /// Make `messages` fit `budget` tokens. In order: shorten tool output except
 /// the two latest, leave out the oldest history (before `history_end`),
 /// shorten every tool output further. The system message and the user's new
-/// message are never removed.
-pub fn fit_context(messages: &mut Vec<ChatMessage>, mut history_end: usize, budget: usize) {
+/// message are never removed. `history_end` is updated to the messages left
+/// out, so calling this again every round never reaches the user's message.
+pub fn fit_context(messages: &mut Vec<ChatMessage>, history_end: &mut usize, budget: usize) {
     let total = |m: &Vec<ChatMessage>| m.iter().map(message_tokens).sum::<usize>();
     let shorten = |m: &mut ChatMessage, keep: usize| {
         if m.content.chars().count() > keep {
@@ -267,9 +268,14 @@ pub fn fit_context(messages: &mut Vec<ChatMessage>, mut history_end: usize, budg
     for &i in tools.iter().rev().skip(2) {
         shorten(&mut messages[i], 600);
     }
-    while total(messages) > budget && history_end > 1 {
+    // Never start the kept history on a lone answer: drop whole exchanges.
+    while total(messages) > budget && *history_end > 1 {
         messages.remove(1);
-        history_end -= 1;
+        *history_end -= 1;
+        while *history_end > 1 && messages[1].role != "user" {
+            messages.remove(1);
+            *history_end -= 1;
+        }
     }
     if total(messages) > budget {
         for m in messages.iter_mut().filter(|m| m.role == "tool") {
@@ -352,7 +358,7 @@ impl<'a> ChatLoop<'a> {
             }
         }
         // Everything before the user's new message is earlier history.
-        let history_end = messages.len().saturating_sub(1);
+        let mut history_end = messages.len().saturating_sub(1);
 
         // Tools: the basic ones and the utilities this task calls for.
         let mut tools = basic_tools();
@@ -378,7 +384,7 @@ impl<'a> ChatLoop<'a> {
             // Keep the request inside the model's context: shorten old tool
             // output, then leave out the oldest history.
             let reply_room = (self.config.context_tokens / 4).clamp(1024, self.config.max_tokens.max(1024));
-            fit_context(&mut messages, history_end, self.config.context_tokens.saturating_sub(reply_room + tool_tokens(&tools)) as usize);
+            fit_context(&mut messages, &mut history_end,self.config.context_tokens.saturating_sub(reply_room + tool_tokens(&tools)) as usize);
             let options = ChatOptions { max_tokens: reply_room.min(self.config.max_tokens), temperature: self.config.temperature, top_p: self.config.top_p, reasoning: self.config.reasoning };
             let reply = engine.chat_with_stop(&messages, &tools, &options, Some(self.cancel.flag()), &mut on_text)?;
             speed = reply.tokens_per_second.or(speed);
