@@ -168,7 +168,7 @@ const baseName = (p) => p.split(/[\\/]/).pop();
 const fileIcon = (p) => el("span", { text: /\.(png|jpe?g|webp|gif|bmp)$/i.test(p) ? "🖼" : "📄" });
 
 async function openChat(id) {
-  if (state.current !== id) { saveDraft(); state.current = id; restoreDraft(); window.__TAURI__?.event?.emit("code-chat", id)?.catch?.(() => {}); }
+  if (state.current !== id) { saveDraft(); state.current = id; restoreDraft(); tellCode(); }
   const chat = state.chats.find((c) => c.id === id);
   $("#title").textContent = chat ? chat.title : "Conversation";
   const list = await call("chat_messages", { id });
@@ -314,6 +314,7 @@ const composed = (text, files) => (files.length ? `${text}\n${files.map((f) => (
 async function sendText(text, files, queued = null) {
   if (!state.current && !queued) {
     state.current = await call("new_chat", { folder: null });
+    tellCode();
     messages.textContent = "";
   }
   const chat = queued?.chat || state.current;
@@ -534,7 +535,10 @@ $("#new-folder").addEventListener("click", async () => {
 addEventListener("keydown", (e) => { if (e.ctrlKey && e.key.toLowerCase() === "n") { e.preventDefault(); newChat(); } });
 $("#open-models").addEventListener("click", () => call("open_window", { kind: "models" }));
 $("#open-manager").addEventListener("click", () => call("open_window", { kind: "manager" }));
-$("#open-code").addEventListener("click", () => call("open_window", { kind: "code", tab: state.current || null }).catch((e) => toast(String(e))));
+$("#open-code").addEventListener("click", () => call("open_window", { kind: "code", tab: state.current || null }).then(tellCode).catch((e) => toast(String(e))));
+// The code window follows the conversation open here.
+function tellCode() { if (state.current) window.__TAURI__?.event?.emit("code-chat", state.current)?.catch?.(() => {}); }
+on("code-ask", tellCode);
 // Code pointed at in the code view goes with the next message.
 on("pointer-added", (ev) => {
   const key = ev.chat || dkey();

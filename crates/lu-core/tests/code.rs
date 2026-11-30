@@ -87,6 +87,23 @@ fn a_pointer_carries_the_code_and_says_when_the_file_changed() {
 }
 
 #[test]
+fn a_stale_pointer_says_where_the_code_went_and_what_is_there_now() {
+    // The owner's case: point at the docstring on line 6, then the model
+    // inserts a comment block above it.
+    let before = "\n\n\n\ndef greet(name: str) -> str:\n    \"\"\"Return a friendly greeting.\"\"\"\n    return name\n";
+    let after = "\n\n\n\ndef greet(name: str) -> str:\n    # Defines greet\n    # and returns a string.\n    \"\"\"Return a friendly greeting.\"\"\"\n    return name\n";
+    let p = Pointer::new(Path::new("sample_program.py"), before, 6, 6, None);
+    let msg = p.for_model(Some(after));
+    assert!(msg.contains("STALE"), "{msg}");
+    assert!(msg.contains("That code is now at line 8."), "{msg}");
+    assert!(msg.contains("Line 6 now holds:\n```\n    # Defines greet\n```"), "{msg}");
+    // Gone from the file.
+    let gone = p.for_model(Some("def greet(name):\n    return name\n"));
+    assert!(gone.contains("no longer in the file"), "{gone}");
+    assert!(p.for_model(None).contains("no longer exists"));
+}
+
+#[test]
 fn a_pointer_never_sends_more_than_the_limit() {
     let text: String = (1..=1000).map(|n| format!("line {n}\n")).collect();
     let p = Pointer::new(Path::new("big.txt"), &text, 1, 1000, None);

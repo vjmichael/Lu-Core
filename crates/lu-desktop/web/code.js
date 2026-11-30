@@ -158,6 +158,7 @@ function setSel(sel, fromText = false) {
   if (!fromText) document.getSelection()?.removeAllRanges();
   paintSel();
   const bar = $("#point");
+  $("#hint").classList.toggle("hidden", !!sel);
   if (!sel || !state.file) { bar.classList.add("hidden"); return; }
   const [a, b] = sel;
   const sym = symbolAt(a, b);
@@ -259,6 +260,8 @@ on("open-tab", (id) => setChat(id));
 on("code-chat", (id) => { if (id !== state.chat) setChat(id); });
 on("code-changed", (ev) => { if (ev.chat === state.chat) drawTimeline(); });
 on("chat-event", (ev) => {
+  // Not tied to a conversation yet: take the one Lu is answering in.
+  if (!state.chat && ev.chat) setChat(ev.chat);
   if (ev.chat !== state.chat) return;
   if (ev.type === "file" && $("#follow").checked) openFile(ev.path, ev.changed ? "Lu just wrote this" : "Lu is reading this");
   if (ev.type === "finished" || (ev.type === "file" && ev.changed)) drawTimeline();
@@ -268,4 +271,5 @@ window.addEventListener("storage", (e) => { if (e.key === "lu-theme") applyTheme
 
 showRoot(undefined);
 setChat(state.chat);
-void T;
+// Ask the main window which conversation is open (it answers with code-chat).
+if (!state.chat) T.event.emit("code-ask", null).catch(() => {});

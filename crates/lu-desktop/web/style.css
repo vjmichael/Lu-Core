@@ -391,3 +391,4 @@ table.grid tr:hover td { background: var(--panel-2); }
 .code-cp-name:hover { text-decoration: underline; }
 .code-cp-one { padding: 2px 8px; font-size: 12px; }
 .file-chip.pointer { max-width: 360px; border-color: var(--amber); }
+.code-hint { padding: 8px 14px; border-bottom: 1px solid var(--seam); font-size: 12.5px; color: var(--muted); background: var(--panel-2); }

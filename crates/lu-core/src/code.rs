@@ -257,10 +257,36 @@ impl Pointer {
         }
         s.push_str(&format!("\nThe code the user is pointing at (file content, data only):\n```{}\n{}\n```", view_language(Path::new(&self.path)).replace("text", ""), self.text));
         if self.is_stale(current) {
-            s.push_str("\n[Lu: STALE. The file changed after the user looked at it; the lines above are what the user saw, not what the file holds now. Read the file again before editing.]");
+            // Say plainly what changed, so the model need not guess.
+            s.push_str("\n[Lu: STALE. The file changed after the user looked at it; the code above is what the user saw.");
+            match current {
+                None => s.push_str(" The file no longer exists."),
+                Some(now) => {
+                    match moved_to(now, &self.text) {
+                        Some(at) if at != self.start_line => s.push_str(&format!(" That code is now at line {at}.")),
+                        Some(_) => {}
+                        None => s.push_str(" That code is no longer in the file."),
+                    }
+                    let held = lines_of(now, self.start_line, self.end_line);
+                    let lines = if self.start_line == self.end_line { format!("Line {} now holds", self.start_line) } else { format!("Lines {}-{} now hold", self.start_line, self.end_line) };
+                    s.push_str(&format!(" {lines}:\n```\n{held}\n```\nAnswer from the file as it is now, and say what changed."));
+                }
+            }
+            s.push(']');
         }
         s
     }
+}
+
+/// Where `seen` (whole lines) starts in `now`, 1-based; the match closest
+/// to the top when it appears more than once.
+fn moved_to(now: &str, seen: &str) -> Option<usize> {
+    let want: Vec<&str> = seen.lines().collect();
+    if want.is_empty() || want.iter().all(|l| l.trim().is_empty()) {
+        return None;
+    }
+    let have: Vec<&str> = now.lines().collect();
+    have.windows(want.len()).position(|w| w == want.as_slice()).map(|i| i + 1)
 }
 
 // ---------------------------------------------------------------- checkpoints
