@@ -120,23 +120,42 @@ export function toast(text, ms = 4200) {
 }
 
 // ---------- replies: a small Markdown subset, as DOM nodes ----------
+// TeX as KaTeX HTML; the source as plain text if KaTeX is missing or the TeX
+// is broken past what KaTeX shows in red.
+export function mathNode(tex, display) {
+  const n = el(display ? "div" : "span", { class: display ? "math math-block" : "math" });
+  if (window.katex) {
+    try { window.katex.render(tex, n, { displayMode: display, throwOnError: false, strict: "ignore", trust: false, maxExpand: 500, maxSize: 20 }); return n; }
+    catch {}
+  }
+  n.textContent = display ? tex : `$${tex}$`;
+  return n;
+}
+// Inline math: $…$ (not prices like "$5 and $10": no space just inside the
+// dollars, no digit right after the closing one, not \$), $$…$$ and \(…\).
+const MATH = String.raw`\$\$[^$]+?\$\$|(?<![\\$])\$(?=[^\s$])(?:[^$\n\\]|\\.)+?(?<=[^\s\\])\$(?![\d$])|\\\(.+?\\\)`;
 function inline(text, parent) {
-  // `code`, **bold**, *italic*, [links](https://…) and bare https:// links;
-  // everything else is plain text.
-  const re = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\(https?:\/\/[^)\s]+\)|https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"\]])/g;
+  // `code`, math, **bold**, *italic*, [links](https://…) and bare https://
+  // links; everything else is plain text.
+  const re = new RegExp(String.raw`(\x60[^\x60\n]+\x60|` + MATH + String.raw`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\(https?:\/\/[^)\s]+\)|https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"\]])`, "g");
   let last = 0, m;
   while ((m = re.exec(text))) {
-    if (m.index > last) parent.append(text.slice(last, m.index));
+    if (m.index > last) parent.append(unescapeDollar(text.slice(last, m.index)));
     const t = m[0];
-    if (t.startsWith("[")) { const m = t.match(/^\[([^\]]+)\]\((.+)\)$/); parent.append(link(m[1], m[2])); }
+    if (t.startsWith("$$")) parent.append(mathNode(t.slice(2, -2).trim(), true));
+    else if (t.startsWith("$")) parent.append(mathNode(t.slice(1, -1), false));
+    else if (t.startsWith("\\(")) parent.append(mathNode(t.slice(2, -2), false));
+    else if (t.startsWith("[")) { const m = t.match(/^\[([^\]]+)\]\((.+)\)$/); parent.append(link(m[1], m[2])); }
     else if (/^https?:/.test(t)) parent.append(link(t, t));
     else if (t.startsWith("`")) parent.append(el("code", { text: t.slice(1, -1) }));
     else if (t.startsWith("**")) parent.append(el("strong", { text: t.slice(2, -2) }));
     else parent.append(el("em", { text: t.slice(1, -1) }));
     last = m.index + t.length;
   }
-  if (last < text.length) parent.append(text.slice(last));
+  if (last < text.length) parent.append(unescapeDollar(text.slice(last)));
 }
+// "\$" is how a model writes a plain dollar sign next to math.
+const unescapeDollar = (s) => s.replaceAll("\\$", "$");
 // Links open in the user's own browser, never inside Lu.
 function link(text, url) {
   const a = el("a", { class: "link", href: url, title: url, text });
@@ -192,6 +211,31 @@ export function renderReply(text, into) {
         continue;
       }
       into.append(el("pre", {}, el("code", { text: code.join("\n") })));
+      continue;
+    }
+    // Display math: $$…$$ or \[…\] starting a line, on one line or several.
+    const open = line.trim().match(/^(\$\$|\\\[)/);
+    const close = open && (open[1] === "$$" ? "$$" : "\\]");
+    const first = open ? line.trim().slice(2) : "";
+    const firstAt = open ? first.indexOf(close) : -1;
+    // "$$x$$ and more" is inline math in a sentence, not a block.
+    if (open && !(firstAt >= 0 && first.slice(firstAt + 2).trim())) {
+      const tex = [];
+      let closed = false;
+      i++;
+      if (firstAt >= 0) { tex.push(first.slice(0, firstAt)); closed = true; }
+      else {
+        if (first.trim()) tex.push(first);
+        while (i < lines.length) {
+          const l = lines[i++];
+          const at = l.indexOf(close);
+          if (at >= 0) { tex.push(l.slice(0, at)); closed = true; break; }
+          tex.push(l);
+        }
+      }
+      flush(); list = null;
+      // Still streaming: the source as it comes, drawn once it closes.
+      into.append(closed ? mathNode(tex.join("\n").trim(), true) : el("div", { class: "math-block faint", text: tex.join("\n") }));
       continue;
     }
     // A markdown table: a header row, a |---| row, then rows.
