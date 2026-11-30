@@ -139,7 +139,7 @@ fn tool_guard_lets_a_long_analysis_use_the_same_tools() {
     let mut g = ToolLoopGuard::new(ToolLoopLimits::default());
     for n in 0..120 {
         let (kind, text) = if n % 3 == 0 { ("search_files", format!("{{\"query\":\"fn {n}\"}}")) } else { ("read_file", format!("{{\"path\":\"src/m{n}.rs\"}}")) };
-        assert_eq!(act(&mut g, &kind, &text, &format!("contents {n}")), ToolLoopVerdict::Continue, "stopped at {n}");
+        assert_eq!(act(&mut g, kind, &text, &format!("contents {n}")), ToolLoopVerdict::Continue, "stopped at {n}");
     }
 }
 
