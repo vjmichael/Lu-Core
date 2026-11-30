@@ -275,6 +275,9 @@ button, input, textarea, select { font: inherit; color: inherit; }
 
 .thread { flex: 1; min-height: 0; padding: 26px 0 12px; }
 .thread .inner { max-width: 820px; margin: 0 auto; padding: 0 28px; }
+/* Scrolling up while Lu writes stops following; this brings it back. */
+.to-latest { position: sticky; bottom: 10px; display: block; margin: 0 auto; padding: 5px 14px; border-radius: 999px; border: 1px solid var(--seam-strong); background: var(--panel, #fff); color: inherit; font: inherit; font-size: 12px; cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,.15); }
+.to-latest.hidden { display: none; }
 .msg { margin: 0 0 22px; }
 .msg.user { display: flex; justify-content: flex-end; }
 .msg.user .body { background: var(--panel-3); border: 1px solid var(--seam); border-radius: 16px 16px 4px 16px; padding: 10px 14px; max-width: 78%; white-space: pre-wrap; }

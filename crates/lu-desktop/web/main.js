@@ -241,10 +241,38 @@ function retry(answer) {
   sendText(text, files);
   void body;
 }
+// The thread follows new text only while the user has not scrolled away.
+// Only the user's own scrolling changes that: moving up from where Lu put
+// the view stops following; reaching the bottom again (or "Latest", or
+// sending) starts it.
+const scrollState = { follow: true, placed: 0 };
 function scrollDown(force) {
   const t = $("#thread");
-  if (force || t.scrollHeight - t.scrollTop - t.clientHeight < 160) t.scrollTop = t.scrollHeight;
+  if (force) scrollState.follow = true;
+  if (scrollState.follow) {
+    t.scrollTop = t.scrollHeight;
+    scrollState.placed = t.scrollTop;
+  }
+  drawToLatest();
 }
+function drawToLatest() {
+  const b = $("#to-latest");
+  const streaming = !!state.current && state.streams.has(state.current);
+  b.classList.toggle("hidden", scrollState.follow || !streaming);
+}
+(() => {
+  const t = $("#thread");
+  t.addEventListener("scroll", () => {
+    const atBottom = t.scrollHeight - t.scrollTop - t.clientHeight < 8;
+    if (atBottom) scrollState.follow = true;
+    else if (t.scrollTop < scrollState.placed - 2) scrollState.follow = false;
+    if (scrollState.follow) scrollState.placed = t.scrollTop;
+    drawToLatest();
+  }, { passive: true });
+  // A wheel turn up stops following at once, before the next chunk lands.
+  t.addEventListener("wheel", (e) => { if (e.deltaY < 0) { scrollState.follow = false; drawToLatest(); } }, { passive: true });
+  $("#to-latest").addEventListener("click", () => scrollDown(true));
+})();
 
 async function newChat(folder = null) {
   const id = await call("new_chat", { folder });
@@ -313,6 +341,7 @@ function setBusy() {
   const b = !!state.current && state.streams.has(state.current);
   sendBtn.textContent = b ? "Stop" : "Send";
   sendBtn.classList.toggle("danger", b);
+  drawToLatest();
   $("#hint").textContent = b ? "Lu is answering… Enter queues your message · Esc or Stop stops the answer" : "Enter to send · Shift+Enter for a new line · drop files to attach";
 }
 function stopCurrent() { if (state.current && state.streams.has(state.current)) call("stop_chat", { chat: state.current }); }
