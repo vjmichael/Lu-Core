@@ -412,3 +412,28 @@ fn real_hub_search_and_review() {
     }
     assert!(!r.choices.is_empty());
 }
+
+#[test]
+fn model_cards_are_cleaned_for_display() {
+    let md = "---\nlicense: apache-2.0\ntags: [gguf]\n---\n\n# Qwen\n<!-- hidden -->\n<div align=\"center\"><img src=\"https://x.org/logo.png\" alt=\"Logo\" width=\"200\"/></div>\n<p>Some <b>bold</b> text</p>\n![chart](./assets/bench.png)\n<script>alert(1)</script>\n\n\n\nEnd";
+    let c = lu_core::hf::clean_card(md, "https://huggingface.co/o/r/resolve/abc/");
+    assert!(!c.contains("license:") && !c.contains("hidden") && !c.contains('<'), "{c}");
+    assert!(c.contains("![Logo](https://x.org/logo.png)"), "{c}");
+    assert!(c.contains("![chart](https://huggingface.co/o/r/resolve/abc/assets/bench.png)"), "{c}");
+    assert!(c.contains("Some bold text") && c.starts_with("# Qwen") && c.ends_with("End"), "{c}");
+    assert!(!c.contains("\n\n\n"), "{c}");
+}
+
+/// Real Hub: trending list and one model card.
+#[test]
+#[ignore]
+fn real_trending_and_card() {
+    let hub = lu_core::hf::Hub::official();
+    let t = hub.recommended(5).unwrap();
+    for l in &t {
+        println!("{} {}", l.repo_id, l.downloads);
+    }
+    let r = hub.review("unsloth/Qwen3.8-27B-GGUF", None).unwrap();
+    let card = hub.model_card("unsloth/Qwen3.8-27B-GGUF", &r.revision).unwrap();
+    println!("--- card {} chars\n{}", card.len(), card.chars().take(1200).collect::<String>());
+}

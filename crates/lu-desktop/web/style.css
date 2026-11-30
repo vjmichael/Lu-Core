@@ -1,3 +1,9 @@
+.subtabs { display: flex; gap: 4px; border-bottom: 1px solid var(--seam); margin: 4px 0 16px; }
+.subtab { border: 0; background: none; padding: 8px 12px; color: var(--muted); cursor: pointer; font: inherit; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.subtab.on { color: inherit; border-bottom-color: var(--c2); }
+.model-card { margin: 0; }
+.model-card .body { font-size: 14px; }
+.model-card .media img.media-image { max-height: 360px; }
 .queued-chip { display: inline-flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; color: var(--muted); }
 .queued-chip .x { border: 0; background: none; cursor: pointer; color: var(--muted); font-size: 14px; padding: 0 2px; }
 .findings { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }

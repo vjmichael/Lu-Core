@@ -303,6 +303,121 @@ pub fn parse_review(info: &[u8], tree: &[u8], repo_id: &str) -> Result<RepoRevie
 
 /// The Hub over HTTPS. Redirects are followed by Lu, only to HTTPS hosts
 /// under huggingface.co or hf.co (the file CDN lives there).
+/// Most bytes read from a model card.
+const MAX_CARD: u64 = 512 * 1024;
+
+/// A model card as Lu shows it: the YAML header, HTML comments and HTML
+/// tags removed (text kept), `<img>` turned into `![alt](address)` and
+/// relative picture addresses made absolute under `resolve_base`. The
+/// result is shown with Lu's plain-text renderer; nothing in it runs.
+pub fn clean_card(md: &str, resolve_base: &str) -> String {
+    let mut s = md.replace("\r\n", "\n");
+    if s.starts_with("---\n") {
+        if let Some(end) = s[4..].find("\n---") {
+            let after = 4 + end + 4;
+            s = s[after..].trim_start_matches(['-', '\n']).to_owned();
+        }
+    }
+    // HTML comments.
+    while let Some(a) = s.find("<!--") {
+        match s[a..].find("-->") {
+            Some(b) => s.replace_range(a..a + b + 3, ""),
+            None => s.truncate(a),
+        }
+    }
+    let abs = |src: &str| -> Option<String> {
+        let src = src.trim();
+        if src.starts_with("https://") {
+            Some(src.to_owned())
+        } else if src.starts_with("//") {
+            Some(format!("https:{src}"))
+        } else if !src.is_empty() && !src.contains("://") && !src.starts_with("data:") && !src.starts_with('#') {
+            Some(format!("{resolve_base}{}", src.trim_start_matches("./").trim_start_matches('/')))
+        } else {
+            None
+        }
+    };
+    // Tags: <img> becomes a picture line, <br> a line break, others go.
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let tail = &rest[lt..];
+        let is_tag = tail[1..].chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '/');
+        let Some(gt) = tail.find('>').filter(|_| is_tag) else {
+            out.push('<');
+            rest = &tail[1..];
+            continue;
+        };
+        let tag = &tail[1..gt];
+        let name: String = tag.trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+        // Scripts and styles: their contents go too.
+        if (name == "script" || name == "style") && !tag.starts_with('/') {
+            let close = format!("</{name}");
+            rest = match tail.to_ascii_lowercase().find(&close) {
+                Some(c) => tail[c..].find('>').map_or("", |e| &tail[c + e + 1..]),
+                None => "",
+            };
+            continue;
+        }
+        if name == "img" {
+            let attr = |k: &str| {
+                let lower = tag.to_ascii_lowercase();
+                let i = lower.find(&format!("{k}="))?;
+                let v = tag[i + k.len() + 1..].trim_start();
+                let q = v.chars().next()?;
+                if q == '"' || q == '\'' { v[1..].split(q).next().map(str::to_owned) } else { v.split(|c: char| c.is_whitespace() || c == '/').next().map(str::to_owned) }
+            };
+            if let Some(src) = attr("src").and_then(|v| abs(&v)) {
+                out.push_str(&format!("\n![{}]({src})\n", attr("alt").unwrap_or_default().replace(['[', ']', '\n'], " ").trim()));
+            }
+        } else if name == "br" || name == "p" || name == "div" || name.starts_with('h') && name.len() == 2 {
+            out.push('\n');
+        }
+        rest = &tail[gt + 1..];
+    }
+    out.push_str(rest);
+    // Relative Markdown pictures: ![alt](path) under the repository.
+    let mut fixed = String::with_capacity(out.len());
+    let mut r = out.as_str();
+    while let Some(i) = r.find("](") {
+        let (head, tail) = r.split_at(i + 2);
+        fixed.push_str(head);
+        let end = tail.find(')').unwrap_or(tail.len());
+        let target = &tail[..end];
+        let is_pic = head.rfind("![").is_some_and(|p| !head[p..head.len() - 2].contains("]("));
+        if is_pic && !target.starts_with("http") {
+            fixed.push_str(&abs(target).unwrap_or_else(|| target.to_owned()));
+        } else {
+            fixed.push_str(target);
+        }
+        r = &tail[end..];
+    }
+    fixed.push_str(r);
+    // Collapse runs of blank lines.
+    // Indentation left over from HTML is not meant as code; fenced code keeps its own.
+    let mut text = String::new();
+    let mut blank = 0;
+    let mut fence = false;
+    for line in fixed.lines() {
+        if line.trim_start().starts_with("```") {
+            fence = !fence;
+        }
+        let line = if fence || line.trim_start().starts_with("```") { line } else { line.trim_start() };
+        if line.trim().is_empty() {
+            blank += 1;
+            if blank > 1 {
+                continue;
+            }
+        } else {
+            blank = 0;
+        }
+        text.push_str(line.trim_end());
+        text.push('\n');
+    }
+    text.trim().to_owned()
+}
+
 pub struct Hub {
     base: String,
     agent: ureq::Agent,
@@ -388,6 +503,29 @@ impl Hub {
             404 => Err(HubError::Http(404, "not found on the Hub".into())),
             s => Err(HubError::Http(s, String::from_utf8_lossy(&body[..body.len().min(200)]).into_owned())),
         }
+    }
+
+    /// GGUF models trending on the Hub now (what Discover shows first).
+    pub fn recommended(&self, limit: usize) -> Result<Vec<ModelLead>, HubError> {
+        let raw = self.get_json(&format!("/api/models?filter=gguf&sort=trendingScore&direction=-1&limit={}&cardData=true", limit.clamp(1, 50)))?;
+        parse_search(&raw)
+    }
+
+    /// A repository's model card (its README), cleaned for display: see
+    /// [`clean_card`]. `revision` pins it to the reviewed commit.
+    pub fn model_card(&self, repo_id: &str, revision: &str) -> Result<String, HubError> {
+        if !valid_repo(repo_id) || !valid_revision(revision) {
+            return Err(HubError::Invalid("not owner/name at a commit".into()));
+        }
+        let resp = self.get(&format!("{}/{repo_id}/raw/{revision}/README.md", self.base), None)?;
+        match resp.status().as_u16() {
+            200 => {}
+            404 => return Ok(String::new()),
+            401 | 403 => return Err(HubError::Unavailable("the Hub refused access (gated or private)".into())),
+            s => return Err(HubError::Http(s, "model card".into())),
+        }
+        let text = resp.into_body().with_config().limit(MAX_CARD).lossy_utf8(true).read_to_string().map_err(|e| HubError::Network(e.to_string()))?;
+        Ok(clean_card(&text, &format!("{}/{repo_id}/resolve/{revision}/", self.base)))
     }
 
     /// Search GGUF models by name, most downloaded first.

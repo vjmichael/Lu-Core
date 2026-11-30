@@ -854,6 +854,17 @@ async fn hf_search(app: State<'_, App>, query: String) -> R<Vec<Value>> {
     let leads = app.base.hub.search(&query, 30).map_err(s)?;
     Ok(leads.into_iter().map(|l| json!({"repo": l.repo_id, "license": l.license, "downloads": l.downloads, "likes": l.likes, "unavailable": l.unavailable})).collect())
 }
+/// What Discover shows before any search: GGUF models trending on the Hub.
+#[tauri::command]
+async fn hf_recommended(app: State<'_, App>) -> R<Vec<Value>> {
+    let leads = app.base.hub.recommended(30).map_err(s)?;
+    Ok(leads.into_iter().map(|l| json!({"repo": l.repo_id, "license": l.license, "downloads": l.downloads, "likes": l.likes, "unavailable": l.unavailable})).collect())
+}
+/// A model's card (README) at the reviewed commit, cleaned for display.
+#[tauri::command]
+async fn hf_card(app: State<'_, App>, repo: String, revision: String) -> R<String> {
+    app.base.hub.model_card(&repo, &revision).map_err(s)
+}
 #[tauri::command]
 async fn hf_files(app: State<'_, App>, repo: String) -> R<Value> {
     let r = app.base.hub.review(&repo, None).map_err(s)?;
@@ -1169,7 +1180,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             library, new_chat, rename_chat, delete_chat, new_folder, rename_folder, delete_folder, move_chat, search_chats, chat_messages, trash, restore_chat, erase_chat, send_message, chat_live, stop_chat, answer_approval,
             model_status, load_model, unload_model, models, save_model_settings, rename_model, remove_model, delete_model, import_model, scan_models,
-            hf_search, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
+            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
         ])
         .run(tauri::generate_context!())
         .expect("Lu failed to start");

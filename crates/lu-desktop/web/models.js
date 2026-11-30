@@ -1,4 +1,4 @@
-import { call, on, el, $, bytes, toast, confirmBox } from "./common.js";
+import { call, on, el, $, bytes, toast, confirmBox, renderReply } from "./common.js";
 
 const page = $("#page");
 let tab = location.hash.slice(1) || "mine";
@@ -101,42 +101,90 @@ function detail(m, st) {
 
 // ---------------------------------------------------------------- discover (Hugging Face)
 let lastQuery = "";
+let trending = null; // what Discover shows before any search
+let fileTab = "card";
 async function discover(results) {
   page.textContent = "";
   const q = el("input", { class: "input", placeholder: "Search models on Hugging Face", value: lastQuery, style: "max-width:420px" });
   const go = async () => {
     lastQuery = q.value.trim();
-    if (!lastQuery) return;
-    body.textContent = "";
-    body.append(el("div", { class: "muted", style: "padding:20px", text: "Searching…" }));
-    try { discover(await call("hf_search", { query: lastQuery })); } catch (e) { body.textContent = ""; body.append(el("div", { class: "notice", style: "margin:20px", text: String(e) })); }
+    if (!lastQuery) { discover(); return; }
+    list.textContent = "";
+    list.append(el("div", { class: "muted", style: "padding:12px", text: "Searching…" }));
+    try { discover(await call("hf_search", { query: lastQuery })); } catch (e) { list.textContent = ""; list.append(el("div", { class: "notice", style: "margin:12px", text: String(e) })); }
   };
   q.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
   page.append(head("Discover · Hugging Face", q, el("button", { class: "btn primary", onclick: go }, "Search")));
   const body = el("div", { class: "split" });
   page.append(body);
   const list = el("div", { class: "list scroll" });
-  const right = el("div", { class: "detail scroll" }, el("div", { class: "muted", text: results ? "Pick a model to see its files." : "Models come from huggingface.co. Search by name, for example “Qwen3.8” or “gemma 4”." }));
+  const right = el("div", { class: "detail scroll" }, el("div", { class: "muted", text: "Pick a model to see its card and files. Models come from huggingface.co." }));
   body.append(list, right);
-  for (const r of results || []) {
-    list.append(el("div", { class: "card", onclick: (e) => { for (const c of list.children) c.classList.remove("on"); e.currentTarget.classList.add("on"); files(r, right); } },
+  // Before any search: what is trending on Hugging Face now.
+  const shown = results || trending;
+  list.append(el("div", { class: "group-title", style: "padding:4px 6px 8px" }, el("span", { class: "label", text: results ? `Results for “${lastQuery}”` : "Trending on Hugging Face" })));
+  if (!shown) {
+    list.append(el("div", { class: "muted", style: "padding:12px", text: "Loading…" }));
+    try { trending = await call("hf_recommended"); } catch (e) { list.lastChild.textContent = "Could not reach Hugging Face: " + e; return; }
+    if (tab === "discover" && !results) discover();
+    return;
+  }
+  for (const r of shown) {
+    list.append(el("div", { class: "card", onclick: (e) => { for (const c of list.querySelectorAll(".card")) c.classList.remove("on"); e.currentTarget.classList.add("on"); files(r, right); } },
       el("div", { class: "t", text: r.repo }),
       el("div", { class: "s", text: `Hugging Face · ${r.downloads.toLocaleString()} downloads · ${r.license}${r.unavailable ? " · not available" : ""}` })));
   }
-  if (results && !results.length) list.append(el("div", { class: "muted", style: "padding:12px", text: "Nothing found." }));
+  if (!shown.length) list.append(el("div", { class: "muted", style: "padding:12px", text: "Nothing found." }));
 }
 
+// One model: its card and its files, on two tabs.
 async function files(r, into) {
   into.textContent = "";
-  into.append(el("div", { class: "muted", text: "Loading files…" }));
+  into.append(el("div", { class: "muted", text: "Loading…" }));
   let info;
   try { info = await call("hf_files", { repo: r.repo }); } catch (e) { into.textContent = ""; into.append(el("div", { class: "notice", text: String(e) })); return; }
   into.textContent = "";
-  into.append(el("h2", { style: "margin:0 0 4px;font-size:17px;font-weight:600", text: info.repo }), el("div", { class: "muted", style: "margin-bottom:16px", text: `On Hugging Face · huggingface.co/${info.repo} · License: ${info.license}` }));
-  if (info.unavailable) { into.append(el("div", { class: "notice", text: "This model needs a Hugging Face account to download, which Lu does not support yet." })); return; }
+  into.append(el("h2", { style: "margin:0 0 4px;font-size:17px;font-weight:600", text: info.repo }),
+    el("div", { class: "muted", style: "margin-bottom:12px", text: `On Hugging Face · huggingface.co/${info.repo} · License: ${info.license}` }));
+  const tabs = el("div", { class: "subtabs" });
+  const pane = el("div", {});
+  into.append(tabs, pane);
+  const show = (t) => {
+    fileTab = t;
+    for (const b of tabs.children) b.classList.toggle("on", b.dataset.t === t);
+    pane.textContent = "";
+    (t === "card" ? cardPane : filesPane)(info, pane);
+  };
+  for (const [t, label] of [["card", "Model card"], ["files", `Files (${info.choices.length})`]]) {
+    const b = el("button", { class: "subtab", onclick: () => show(t) }, label);
+    b.dataset.t = t;
+    tabs.append(b);
+  }
+  show(fileTab);
+}
+
+const cards = new Map(); // repo@revision -> cleaned card text
+async function cardPane(info, pane) {
+  const key = `${info.repo}@${info.revision}`;
+  if (!cards.has(key)) {
+    pane.append(el("div", { class: "muted", text: "Loading the model card…" }));
+    try { cards.set(key, await call("hf_card", { repo: info.repo, revision: info.revision })); }
+    catch (e) { pane.textContent = ""; pane.append(el("div", { class: "notice", text: "The model card could not be loaded: " + e })); return; }
+    if (fileTab !== "card" || !pane.isConnected) return;
+    pane.textContent = "";
+  }
+  const text = cards.get(key);
+  if (!text) { pane.append(el("div", { class: "muted", text: "This model has no card." })); return; }
+  const body = el("div", { class: "body" });
+  renderReply(text, body);
+  pane.append(el("div", { class: "msg lu model-card" }, body), el("div", { class: "faint", style: "font-size:12px;margin-top:12px", text: "Written by the model’s publisher on Hugging Face. Pictures load when you click them." }));
+}
+
+function filesPane(info, pane) {
+  if (info.unavailable) { pane.append(el("div", { class: "notice", text: "This model needs a Hugging Face account to download, which Lu does not support yet." })); return; }
   const proj = info.projectors[0];
-  const withVision = proj ? el("input", { type: "checkbox", id: "vision" }) : null;
-  if (proj) into.append(el("label", { style: "display:flex;gap:8px;align-items:center;margin-bottom:12px" }, withVision, `Also get image support (${bytes(proj.bytes)})`));
+  const withVision = proj ? el("input", { type: "checkbox", checked: true }) : null;
+  if (proj) pane.append(el("label", { style: "display:flex;gap:8px;align-items:center;margin:4px 0 12px" }, withVision, `Also get image support (${bytes(proj.bytes)}) so the model can see pictures`));
   const table = el("table", { class: "grid" }, el("tr", {}, el("th", { text: "Version" }), el("th", { text: "Size" }), el("th")));
   for (const c of info.choices) {
     const key = dkey(info.repo, c.files[0].path);
@@ -150,7 +198,7 @@ async function files(r, into) {
     drawButton(btn);
     table.append(el("tr", {}, el("td", { text: c.quant || c.label }), el("td", { text: bytes(c.bytes) }), el("td", { style: "text-align:right" }, btn)));
   }
-  into.append(table);
+  pane.append(table);
 }
 
 function drawButton(btn) {
