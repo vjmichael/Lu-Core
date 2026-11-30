@@ -5,8 +5,10 @@
 //! - [`StreamLoopGuard`] stops a generation that is repeating itself (token
 //!   looping). Ported unchanged in behaviour from Lu-AI-GUI
 //!   `generation_loop_guard.rs`.
-//! - [`ToolLoopGuard`] stops a turn that keeps proposing the same action, or
-//!   far too many actions (tool looping).
+//!   It watches the answer and the thinking separately.
+//! - [`ToolLoopGuard`] stops a turn that stops making progress: the same
+//!   request getting the same answer again and again, or a long run of
+//!   actions that find nothing new. Many calls to one tool are fine.
 //! - [`Recovery`] is the repair cap. When a check on the model's work fails,
 //!   the first move is to **restore** the snapshot, never to let the model
 //!   patch a damaged file. Failed repairs of the same job are counted (and
@@ -105,32 +107,57 @@ impl StreamLoopGuard {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToolLoopLimits {
-    /// The same action (same kind and text) this many times in one turn.
-    pub same_action: u32,
-    /// Any actions this many times in one turn.
+    /// The same action giving the same result this many times close together
+    /// (within `window` actions) stops the turn. One fewer gets a nudge.
+    pub same_result: u32,
+    /// How many actions back a repeat still counts. A re-read much later
+    /// (after other work, or after Lu shortened the old copy) is not a loop.
+    pub window: u32,
+    /// Actions in a row that brought nothing not already seen this turn.
+    pub stale_streak: u32,
+    /// Any actions this many times in one turn (a safety ceiling only).
     pub per_turn: u32,
 }
 impl Default for ToolLoopLimits {
     fn default() -> Self {
-        Self { same_action: 3, per_turn: 200 }
+        Self { same_result: 3, window: 8, stale_streak: 10, per_turn: 300 }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolLoopVerdict {
     Continue,
-    /// The model proposed this exact action `count` times this turn.
-    SameAction { count: u32 },
+    /// The same action gave the same result again; the model is told so and
+    /// the turn goes on.
+    Nudge { count: u32 },
+    /// The same action gave the same result `count` times close together.
+    NoProgress { count: u32 },
+    /// `streak` actions in a row brought nothing new.
+    Stalled { streak: u32 },
     /// The turn hit the per-turn action limit.
     TooManyActions { count: u32 },
 }
 
-/// Counts the actions of one turn. Make a new one per user turn.
+/// Watches whether a turn's actions make progress. Many calls to the same
+/// tool are normal (Lu has few tools); what stops a turn is asking for the
+/// same thing and getting the same answer, over and over. Make a new one per
+/// user turn.
 #[derive(Default)]
 pub struct ToolLoopGuard {
     limits: ToolLoopLimits,
-    seen: HashMap<String, u32>,
+    /// Per action (kind and text): the last result's hash, when it was seen
+    /// (action number) and how many times in a row it came back unchanged.
+    actions: HashMap<String, (u64, u32, u32)>,
+    /// Hashes of every result seen this turn.
+    results: std::collections::HashSet<u64>,
+    stale: u32,
     total: u32,
+}
+fn quick_hash(parts: &[&str]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    parts.hash(&mut h);
+    h.finish()
 }
 impl ToolLoopGuard {
     pub fn new(limits: ToolLoopLimits) -> Self {
@@ -138,14 +165,34 @@ impl ToolLoopGuard {
     }
     /// Call before running each proposed action; stop the turn on anything
     /// but `Continue`.
-    pub fn observe(&mut self, kind: &str, text: &str) -> ToolLoopVerdict {
+    pub fn observe(&mut self, _kind: &str, _text: &str) -> ToolLoopVerdict {
         self.total += 1;
-        let count = self.seen.entry(format!("{kind}\u{1f}{text}")).or_insert(0);
-        *count += 1;
-        if *count >= self.limits.same_action {
-            ToolLoopVerdict::SameAction { count: *count }
-        } else if self.total >= self.limits.per_turn {
+        if self.total >= self.limits.per_turn {
             ToolLoopVerdict::TooManyActions { count: self.total }
+        } else {
+            ToolLoopVerdict::Continue
+        }
+    }
+    /// Call with each action's result. `Nudge` means tell the model it got
+    /// this before; `NoProgress` and `Stalled` mean stop the turn.
+    pub fn result(&mut self, kind: &str, text: &str, output: &str) -> ToolLoopVerdict {
+        let key = format!("{kind}\u{1f}{text}");
+        let hash = quick_hash(&[output]);
+        let now = self.total;
+        let repeats = match self.actions.get(&key) {
+            Some(&(h, at, n)) if h == hash && now.saturating_sub(at) <= self.limits.window => n + 1,
+            _ => 1,
+        };
+        self.actions.insert(key, (hash, now, repeats));
+        // Anything not seen this turn is progress, from any tool.
+        let new = self.results.insert(quick_hash(&[kind, output]));
+        self.stale = if new { 0 } else { self.stale + 1 };
+        if repeats >= self.limits.same_result {
+            ToolLoopVerdict::NoProgress { count: repeats }
+        } else if self.stale >= self.limits.stale_streak {
+            ToolLoopVerdict::Stalled { streak: self.stale }
+        } else if repeats >= 2 {
+            ToolLoopVerdict::Nudge { count: repeats }
         } else {
             ToolLoopVerdict::Continue
         }

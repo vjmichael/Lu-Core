@@ -1565,6 +1565,7 @@ impl LlamaServer {
         let mut reply = ChatReply { content: String::new(), tool_calls: Vec::new(), finish_reason: "stop".into(), prompt_tokens_per_second: None, tokens_per_second: None };
         let mut calls: BTreeMap<u64, ToolCall> = BTreeMap::new();
         let mut guard = crate::loop_guard::StreamLoopGuard::default();
+        let mut thinking_guard = crate::loop_guard::StreamLoopGuard::default();
         let mut reasoning_chars = 0usize;
         let mut saw_done = false;
         let mut line = String::new();
@@ -1604,6 +1605,11 @@ impl LlamaServer {
             let Some(delta) = choice.get("delta") else { continue };
             if let Some(r) = delta.get("reasoning_content").and_then(|c| c.as_str()) {
                 reasoning_chars += r.chars().count();
+                // Thinking can loop too, unseen until the token limit.
+                if !r.is_empty() && thinking_guard.observe_chunk(r) != crate::loop_guard::StreamLoopVerdict::Continue {
+                    reply.finish_reason = "loop".into();
+                    break;
+                }
             }
             if let Some(text) = delta.get("content").and_then(|c| c.as_str()) {
                 if !text.is_empty() {

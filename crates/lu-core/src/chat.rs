@@ -72,7 +72,8 @@ pub struct ChatConfig {
     pub history_messages: usize,
     /// Characters for the memory block.
     pub memory_budget: usize,
-    /// Model replies per user turn (each tool round is one).
+    /// Model replies per user turn (each tool round is one). A safety
+    /// ceiling only: the loop guard stops turns that stop making progress.
     pub max_rounds: u32,
     pub max_tokens: u32,
     pub temperature: Option<f32>,
@@ -94,7 +95,7 @@ impl ChatConfig {
             workspace: workspace.to_path_buf(),
             history_messages: 16,
             memory_budget: crate::memory::DEFAULT_BUDGET_CHARS,
-            max_rounds: 24,
+            max_rounds: 150,
             max_tokens: 8192,
             temperature: None,
             top_p: None,
@@ -413,10 +414,8 @@ impl<'a> ChatLoop<'a> {
             let mut halt = None;
             for call in &reply.tool_calls {
                 actions += 1;
-                match guard.observe(&call.name, &call.arguments) {
-                    ToolLoopVerdict::Continue => {}
-                    ToolLoopVerdict::SameAction { count } => halt = Some(format!("the model asked for the same action {count} times, so Lu stopped the turn")),
-                    ToolLoopVerdict::TooManyActions { count } => halt = Some(format!("the turn reached {count} actions, so Lu stopped it")),
+                if let ToolLoopVerdict::TooManyActions { count } = guard.observe(&call.name, &call.arguments) {
+                    halt = Some(format!("the turn reached {count} actions, so Lu stopped it"));
                 }
                 if halt.is_none() && self.cancel.is_cancelled() {
                     halt = Some(you_stopped.clone());
@@ -424,9 +423,23 @@ impl<'a> ChatLoop<'a> {
                 let result = if halt.is_some() {
                     "not run: the turn was stopped".to_owned()
                 } else {
-                    let (text, end) = self.run_tool(&turn_id, round, call, on_event);
+                    let (mut text, end) = self.run_tool(&turn_id, round, call, on_event);
                     if end.is_some() {
                         halt = end;
+                    }
+                    // Progress, not repetition, decides: the same request with
+                    // the same answer is pointed out once, then stops the turn.
+                    match guard.result(&call.name, &call.arguments, &text) {
+                        ToolLoopVerdict::Nudge { count } => text.push_str(&format!(
+                            "\n\n[Lu: you made this exact request {count} times and got this same result each time; nothing changed. Use it, or try a different step.]"
+                        )),
+                        ToolLoopVerdict::NoProgress { count } => {
+                            halt.get_or_insert(format!("the model asked for the same thing {count} times and got the same answer each time, so Lu stopped the turn"));
+                        }
+                        ToolLoopVerdict::Stalled { streak } => {
+                            halt.get_or_insert(format!("the last {streak} actions found nothing new, so Lu stopped the turn"));
+                        }
+                        _ => {}
                     }
                     text
                 };

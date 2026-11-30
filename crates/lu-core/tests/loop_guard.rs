@@ -124,15 +124,74 @@ fn stream_guard_stops_repetition_but_not_normal_text() {
     assert_eq!(stops, StreamLoopVerdict::RepeatedOutput);
 }
 
-#[test]
-fn tool_guard_stops_the_same_action_and_runaway_turns() {
-    let mut turn = ToolLoopGuard::new(ToolLoopLimits::default());
-    assert_eq!(turn.observe("execute", "cargo test"), ToolLoopVerdict::Continue);
-    assert_eq!(turn.observe("read", "src/lib.rs"), ToolLoopVerdict::Continue);
-    assert_eq!(turn.observe("execute", "cargo test"), ToolLoopVerdict::Continue);
-    assert_eq!(turn.observe("execute", "cargo test"), ToolLoopVerdict::SameAction { count: 3 });
+/// One action: observe, then its result.
+fn act(g: &mut ToolLoopGuard, kind: &str, text: &str, output: &str) -> ToolLoopVerdict {
+    match g.observe(kind, text) {
+        ToolLoopVerdict::Continue => g.result(kind, text, output),
+        stop => stop,
+    }
+}
 
-    let mut busy = ToolLoopGuard::new(ToolLoopLimits { same_action: 3, per_turn: 50 });
+#[test]
+fn tool_guard_lets_a_long_analysis_use_the_same_tools() {
+    // A deep look at a repository: 120 reads and searches of different
+    // files, many with the same tool, each finding something new.
+    let mut g = ToolLoopGuard::new(ToolLoopLimits::default());
+    for n in 0..120 {
+        let (kind, text) = if n % 3 == 0 { ("search_files", format!("{{\"query\":\"fn {n}\"}}")) } else { ("read_file", format!("{{\"path\":\"src/m{n}.rs\"}}")) };
+        assert_eq!(act(&mut g, &kind, &text, &format!("contents {n}")), ToolLoopVerdict::Continue, "stopped at {n}");
+    }
+}
+
+#[test]
+fn tool_guard_allows_a_repeat_whose_result_changed() {
+    // Run the tests, edit, run them again: same command, new output.
+    let mut g = ToolLoopGuard::new(ToolLoopLimits::default());
+    for n in 0..6 {
+        assert_eq!(act(&mut g, "run_command", "cargo test", &format!("{n} failed")), ToolLoopVerdict::Continue);
+        // Same "edited" text each time, but different requests: no nudge.
+        assert_eq!(act(&mut g, "edit_file", &format!("fix {n}"), "edited"), ToolLoopVerdict::Continue);
+    }
+}
+
+#[test]
+fn tool_guard_allows_rereading_a_file_much_later() {
+    // After other work (or once Lu shortened the old copy), reading a file
+    // again is not a loop.
+    let mut g = ToolLoopGuard::new(ToolLoopLimits::default());
+    for round in 0..4 {
+        assert_eq!(act(&mut g, "read_file", "main.rs", "fn main() {}"), ToolLoopVerdict::Continue, "round {round}");
+        for n in 0..9 {
+            assert_eq!(act(&mut g, "read_file", &format!("r{round}_{n}.rs"), &format!("text {round} {n}")), ToolLoopVerdict::Continue);
+        }
+    }
+}
+
+#[test]
+fn tool_guard_nudges_then_stops_the_same_request_with_the_same_answer() {
+    let mut g = ToolLoopGuard::new(ToolLoopLimits::default());
+    assert_eq!(act(&mut g, "list_dir", ".", "a b c"), ToolLoopVerdict::Continue);
+    assert_eq!(act(&mut g, "list_dir", ".", "a b c"), ToolLoopVerdict::Nudge { count: 2 });
+    assert_eq!(act(&mut g, "list_dir", ".", "a b c"), ToolLoopVerdict::NoProgress { count: 3 });
+}
+
+#[test]
+fn tool_guard_stops_a_run_of_actions_that_find_nothing_new() {
+    // Different requests, all answering "not found": no progress.
+    let mut g = ToolLoopGuard::new(ToolLoopLimits::default());
+    let mut last = ToolLoopVerdict::Continue;
+    for n in 0..11 {
+        last = act(&mut g, "read_file", &format!("guess_{n}.rs"), "error: file not found");
+        if last != ToolLoopVerdict::Continue {
+            break;
+        }
+    }
+    assert_eq!(last, ToolLoopVerdict::Stalled { streak: 10 });
+}
+
+#[test]
+fn tool_guard_has_a_safety_ceiling() {
+    let mut busy = ToolLoopGuard::new(ToolLoopLimits { per_turn: 50, ..ToolLoopLimits::default() });
     let last = (0..50).map(|n| busy.observe("read", &format!("file_{n}.rs"))).last().unwrap();
     assert_eq!(last, ToolLoopVerdict::TooManyActions { count: 50 });
 }
