@@ -384,6 +384,14 @@ function paintApproval(it) {
   const card = it.node;
   if (!card?.isConnected) return;
   card.textContent = "";
+  if (it.stuck) {
+    card.append(el("div", { class: "q", text: "Lu paused this answer: it looks stuck." }), el("div", { class: "f", text: it.reason }),
+      el("div", { class: "faint", style: "font-size:12px;margin:-4px 0 10px", text: "The model was told to try a different approach. Nothing was undone." }));
+    if (it.answer) { card.append(el("div", { class: "muted", text: it.answer === "continue" ? "Continued." : "Stopped." })); return; }
+    const go = (choice) => call("answer_approval", { id: it.id, choice }).catch((e) => toast(String(e)));
+    card.append(el("div", { class: "btns" }, el("button", { class: "btn primary", onclick: () => go("continue") }, "Continue"), el("button", { class: "btn ghost", onclick: () => go("stop") }, "Stop")));
+    return;
+  }
   if (it.folder) card.append(el("div", { class: "q", text: `${it.what} needs a folder Lu is not allowed to work in yet:` }), el("div", { class: "f", text: it.folder }));
   else card.append(el("div", { class: "q", text: `${it.what} came after Lu read outside content. Check it before allowing:` }), el("div", { class: "f", text: it.detail || "" }), it.reason ? el("div", { class: "faint", style: "font-size:12px;margin:-4px 0 10px", text: it.reason }) : null);
   if (it.answer) {
@@ -399,7 +407,7 @@ function paintApproval(it) {
     el("button", { class: "btn ghost", onclick: () => answer("deny") }, "Don’t allow"),
     el("span", { class: "t", text: `Waiting ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` })));
 }
-setInterval(() => { for (const s of state.streams.values()) for (const it of s.items) if (it.kind === "approval" && !it.answer) paintApproval(it); }, 1000);
+setInterval(() => { for (const s of state.streams.values()) for (const it of s.items) if (it.kind === "approval" && !it.stuck && !it.answer) paintApproval(it); }, 1000);
 
 on("chat-event", (ev) => {
   let s = state.streams.get(ev.chat);
@@ -428,6 +436,11 @@ on("chat-event", (ev) => {
     s.items.push(it);
     if (vis) { drawItem(s, it); scrollDown(true); }
     else toast("Lu is waiting for your approval in another conversation.", 6000);
+  } else if (ev.type === "stuck") {
+    const it = { kind: "approval", stuck: true, id: ev.id, reason: ev.reason };
+    s.items.push(it);
+    if (vis) { drawItem(s, it); scrollDown(true); }
+    else toast("Lu paused an answer in another conversation: it looks stuck.", 6000);
   } else if (ev.type === "approval-done") {
     const it = s.items.find((x) => x.id === ev.id);
     if (it) { it.answer = ev.answer; paintApproval(it); }
@@ -570,12 +583,15 @@ $("#settings").addEventListener("click", async (e) => {
   const r = e.currentTarget.getBoundingClientRect();
   const s = await call("app_settings");
   const cur = themeChoice();
-  menu(r.left, r.top - 275, [
+  menu(r.left, r.top - 335, [
     { label: (cur === "light" ? "● " : "") + "Day", run: () => setTheme("light") },
     { label: (cur === "dark" ? "● " : "") + "Night", run: () => setTheme("dark") },
     { label: (cur === "system" ? "● " : "") + "Follow Windows", run: () => setTheme("system") },
     "-",
     { label: (webMediaAuto() ? "● " : "") + "Show web pictures and videos at once", run: () => { try { localStorage.setItem("lu-web-media", webMediaAuto() ? "click" : "auto"); } catch {} toast(webMediaAuto() ? "Web pictures and videos now show at once." : "Web pictures and videos now wait for a click."); } },
+    "-",
+    { label: (s.loop_guard_tools ? "● " : "") + "Pause answers that look stuck", run: () => call("set_loop_guard", { which: "tools", on: !s.loop_guard_tools }).then(() => toast(s.loop_guard_tools ? "Stuck answers are no longer paused." : "Stuck answers will pause for you.")).catch((e) => toast(String(e))) },
+    { label: (s.loop_guard_tokens ? "● " : "") + "Cut replies that repeat themselves", run: () => call("set_loop_guard", { which: "tokens", on: !s.loop_guard_tokens }).then(() => toast(s.loop_guard_tokens ? "Repeating replies are no longer cut." : "Repeating replies will be cut.")).catch((e) => toast(String(e))) },
     "-",
     { label: "Diagnostics…", run: () => call("open_window", { kind: "diagnostics" }) },
     { label: "Work folder…", run: async () => {

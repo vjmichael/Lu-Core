@@ -56,7 +56,7 @@ macro_rules! lu {
         let work = $dir.join("work");
         let files = FileAccess::new(&rec, &snapshots, &gate, WorkingScope::new(std::slice::from_ref(&work)).unwrap(), SnapshotLimits::default());
         let runner = CommandRunner::new(&rec, &snapshots, &gate, SnapshotLimits::default(), &$dir.join("lu-data/runner")).unwrap();
-        let $chat = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: None, profile: None, config: ChatConfig::new(&work), cancel: Default::default(), approve: None, web: None, links: Default::default() };
+        let $chat = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: None, profile: None, config: ChatConfig::new(&work), cancel: Default::default(), approve: None, pause: None, web: None, links: Default::default() };
     };
 }
 
@@ -183,7 +183,8 @@ fn lu_pauses_for_approval_and_continues_or_ends_the_turn() {
     let out = chat.turn(&mut e, &text, &mut |_| {}).unwrap();
     assert_eq!(asked.get(), 1);
     assert_eq!(fs::read_to_string(&outside).unwrap(), "ok");
-    assert!(out.stopped.is_none(), "{:?}", out.stopped);
+    // It runs to the length limit instead of being cut for repeating.
+    assert!(!out.stopped.as_deref().unwrap_or("").contains("repeating"), "{:?}", out.stopped);
     let _ = book;
 
     // No (or the timer ran out): nothing is written and the turn ends there.
@@ -339,4 +340,91 @@ fn fitting_every_round_keeps_the_users_message() {
         assert!(history_end == 1 || m[1].role == "user", "kept history starts with a user message");
     }
     assert_eq!(m.iter().filter(|x| x.content == "calling a tool").count(), 8, "this turn's steps are all kept");
+}
+
+/// A model that keeps asking for the same file and getting the same answer.
+const STUCK: &str = r#"AGAIN TOOL:read_file:{"path":"same.txt"}"#;
+
+fn stuck_turn(name: &str, mode: lu_core::loop_guard::ToolLoopMode, pause: Option<&lu_core::chat::Pauser>) -> (lu_core::chat::TurnOutcome, Vec<String>, u32) {
+    let dir = base(name);
+    fs::write(dir.join("work/same.txt"), "unchanged").unwrap();
+    let mut e = engine(&dir);
+    lu!(dir, chat, book);
+    let mut config = ChatConfig::new(&dir.join("work"));
+    config.tool_loop = mode;
+    let chat = ChatLoop { config, pause, ..chat };
+    let mut notices = Vec::new();
+    let out = chat.turn(&mut e, STUCK, &mut |ev| if let ChatEvent::LoopNotice { reason } = ev { notices.push(reason) }).unwrap();
+    let actions = out.actions;
+    let _ = book;
+    let _ = e.unload();
+    (out, notices, actions)
+}
+
+#[test]
+fn a_stuck_turn_pauses_and_stop_ends_it() {
+    use std::cell::RefCell;
+    let asked = RefCell::new(Vec::new());
+    let stop = |why: &str| {
+        asked.borrow_mut().push(why.to_owned());
+        false
+    };
+    let (out, _, actions) = stuck_turn("stuck-stop", lu_core::loop_guard::ToolLoopMode::Pause, Some(&stop));
+    assert_eq!(asked.borrow().len(), 1, "asked once");
+    assert!(asked.borrow()[0].contains("same thing 3 times"), "{:?}", asked.borrow());
+    assert!(out.stopped.as_deref().unwrap().contains("you chose to stop"), "{:?}", out.stopped);
+    assert_eq!(actions, 3);
+}
+
+#[test]
+fn a_stuck_turn_goes_on_when_the_user_says_continue() {
+    use std::cell::Cell;
+    let asked = Cell::new(0);
+    let go_on = |_: &str| {
+        asked.set(asked.get() + 1);
+        true
+    };
+    let (out, _, actions) = stuck_turn("stuck-go", lu_core::loop_guard::ToolLoopMode::Pause, Some(&go_on));
+    assert!(out.stopped.is_none(), "{:?}", out.stopped);
+    assert_eq!(actions, 30, "the fake model stops on its own after 30 requests");
+    assert_eq!(asked.get(), 10, "asked once per 3 repeats, counting afresh after each Continue");
+}
+
+#[test]
+fn an_unattended_stuck_turn_is_noticed_never_paused() {
+    let never = |_: &str| -> bool { panic!("unattended turns never pause") };
+    let (out, notices, actions) = stuck_turn("stuck-notice", lu_core::loop_guard::ToolLoopMode::Notice, Some(&never));
+    assert!(out.stopped.is_none(), "{:?}", out.stopped);
+    assert_eq!(actions, 30);
+    assert_eq!(notices.len(), 10);
+}
+
+#[test]
+fn with_the_switch_off_nothing_is_flagged() {
+    let never = |_: &str| -> bool { panic!("the switch is off") };
+    let (out, notices, actions) = stuck_turn("stuck-off", lu_core::loop_guard::ToolLoopMode::Off, Some(&never));
+    assert!(out.stopped.is_none() && notices.is_empty());
+    assert_eq!(actions, 30);
+}
+
+#[test]
+fn without_anyone_to_ask_a_stuck_turn_ends() {
+    let (out, _, actions) = stuck_turn("stuck-nobody", lu_core::loop_guard::ToolLoopMode::Pause, None);
+    assert!(out.stopped.as_deref().unwrap().contains("nobody was there"), "{:?}", out.stopped);
+    assert_eq!(actions, 3);
+}
+
+#[test]
+fn with_the_token_switch_off_a_repeating_reply_is_not_cut() {
+    let dir = base("loop-off");
+    let mut e = engine(&dir);
+    lu!(dir, chat, book);
+    let mut config = ChatConfig::new(&dir.join("work"));
+    config.token_loop = false;
+    let chat = ChatLoop { config, ..chat };
+    let out = chat.turn(&mut e, "LOOP please", &mut |_| {}).unwrap();
+    // It runs to the length limit instead of being cut for repeating.
+    assert!(!out.stopped.as_deref().unwrap_or("").contains("repeating"), "{:?}", out.stopped);
+    let _ = book;
+    let _ = e.unload();
 }

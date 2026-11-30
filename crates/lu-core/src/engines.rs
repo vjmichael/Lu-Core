@@ -1293,10 +1293,13 @@ pub struct ChatOptions {
     /// How hard the model thinks, for models whose chat template takes it:
     /// `off`, `on`, `low`, `medium`, `high` (see [`reasoning_levels`]).
     pub reasoning: Option<&'static str>,
+    /// Cut a reply, or its thinking, that starts repeating itself (the
+    /// token-loop switch in Settings; on by default).
+    pub stop_loops: bool,
 }
 impl Default for ChatOptions {
     fn default() -> Self {
-        Self { max_tokens: 4096, temperature: None, top_p: None, reasoning: None }
+        Self { max_tokens: 4096, temperature: None, top_p: None, reasoning: None, stop_loops: true }
     }
 }
 
@@ -1606,14 +1609,14 @@ impl LlamaServer {
             if let Some(r) = delta.get("reasoning_content").and_then(|c| c.as_str()) {
                 reasoning_chars += r.chars().count();
                 // Thinking can loop too, unseen until the token limit.
-                if !r.is_empty() && thinking_guard.observe_chunk(r) != crate::loop_guard::StreamLoopVerdict::Continue {
+                if options.stop_loops && !r.is_empty() && thinking_guard.observe_chunk(r) != crate::loop_guard::StreamLoopVerdict::Continue {
                     reply.finish_reason = "loop".into();
                     break;
                 }
             }
             if let Some(text) = delta.get("content").and_then(|c| c.as_str()) {
                 if !text.is_empty() {
-                    if guard.observe_chunk(text) != crate::loop_guard::StreamLoopVerdict::Continue {
+                    if options.stop_loops && guard.observe_chunk(text) != crate::loop_guard::StreamLoopVerdict::Continue {
                         reply.finish_reason = "loop".into();
                         break;
                     }

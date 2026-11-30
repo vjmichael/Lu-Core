@@ -105,6 +105,35 @@ impl StreamLoopGuard {
 
 // ---------------------------------------------------------------- tools
 
+/// What Lu does when a turn looks stuck (owner decisions D7, D8 and IDE-02
+/// Q10, 2026-11-27 and 2026-11-30). Lu never ends a turn on its own for
+/// this: the model is told first, then the user decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolLoopMode {
+    /// Tell the model, then pause the turn until the user picks Continue or
+    /// Stop. The default.
+    #[default]
+    Pause,
+    /// For unattended tasks: tell the model to try a different approach and
+    /// keep going; nobody is there to click Continue.
+    Notice,
+    /// The Settings switch is off: no tool-loop protection at all (no
+    /// notices, no pauses, no ceiling on actions or replies).
+    Off,
+}
+impl ToolLoopMode {
+    /// The Settings value ("on" or "off"), with a task's override (an
+    /// unattended task logs and notices instead of pausing). The switch is
+    /// the master: off stays off.
+    pub fn from_setting(switch_on: bool, unattended: bool) -> Self {
+        match (switch_on, unattended) {
+            (false, _) => Self::Off,
+            (true, true) => Self::Notice,
+            (true, false) => Self::Pause,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToolLoopLimits {
     /// The same action giving the same result this many times close together
@@ -113,14 +142,15 @@ pub struct ToolLoopLimits {
     /// How many actions back a repeat still counts. A re-read much later
     /// (after other work, or after Lu shortened the old copy) is not a loop.
     pub window: u32,
-    /// Actions in a row that brought nothing not already seen this turn.
+    /// Actions in a row that brought nothing not already seen this turn
+    /// (the owner's W = 8, IDE-02 Q9).
     pub stale_streak: u32,
-    /// Any actions this many times in one turn (a safety ceiling only).
+    /// Actions in one turn before Lu checks in (a pause, not a stop).
     pub per_turn: u32,
 }
 impl Default for ToolLoopLimits {
     fn default() -> Self {
-        Self { same_result: 3, window: 8, stale_streak: 10, per_turn: 300 }
+        Self { same_result: 3, window: 8, stale_streak: 8, per_turn: 300 }
     }
 }
 
@@ -130,11 +160,12 @@ pub enum ToolLoopVerdict {
     /// The same action gave the same result again; the model is told so and
     /// the turn goes on.
     Nudge { count: u32 },
-    /// The same action gave the same result `count` times close together.
+    /// The same action gave the same result `count` times close together:
+    /// the turn looks stuck (notice the model, then pause or carry on).
     NoProgress { count: u32 },
-    /// `streak` actions in a row brought nothing new.
+    /// `streak` actions in a row brought nothing new: stuck as well.
     Stalled { streak: u32 },
-    /// The turn hit the per-turn action limit.
+    /// The turn has made `count` actions: check in with the user.
     TooManyActions { count: u32 },
 }
 
@@ -163,8 +194,15 @@ impl ToolLoopGuard {
     pub fn new(limits: ToolLoopLimits) -> Self {
         Self { limits, ..Default::default() }
     }
-    /// Call before running each proposed action; stop the turn on anything
-    /// but `Continue`.
+    /// The user said Continue (or the model was told to change approach):
+    /// count afresh, keeping what was already seen as not new.
+    pub fn reset(&mut self) {
+        self.actions.clear();
+        self.stale = 0;
+        self.total = 0;
+    }
+    /// Call before running each proposed action; anything but `Continue`
+    /// means check in.
     pub fn observe(&mut self, _kind: &str, _text: &str) -> ToolLoopVerdict {
         self.total += 1;
         if self.total >= self.limits.per_turn {
@@ -174,7 +212,7 @@ impl ToolLoopGuard {
         }
     }
     /// Call with each action's result. `Nudge` means tell the model it got
-    /// this before; `NoProgress` and `Stalled` mean stop the turn.
+    /// this before; `NoProgress` and `Stalled` mean the turn looks stuck.
     pub fn result(&mut self, kind: &str, text: &str, output: &str) -> ToolLoopVerdict {
         let key = format!("{kind}\u{1f}{text}");
         let hash = quick_hash(&[output]);

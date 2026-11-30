@@ -176,17 +176,37 @@ fn tool_guard_nudges_then_stops_the_same_request_with_the_same_answer() {
 }
 
 #[test]
-fn tool_guard_stops_a_run_of_actions_that_find_nothing_new() {
+fn tool_guard_flags_a_run_of_actions_that_find_nothing_new() {
     // Different requests, all answering "not found": no progress.
     let mut g = ToolLoopGuard::new(ToolLoopLimits::default());
     let mut last = ToolLoopVerdict::Continue;
-    for n in 0..11 {
+    for n in 0..9 {
         last = act(&mut g, "read_file", &format!("guess_{n}.rs"), "error: file not found");
         if last != ToolLoopVerdict::Continue {
             break;
         }
     }
-    assert_eq!(last, ToolLoopVerdict::Stalled { streak: 10 });
+    assert_eq!(last, ToolLoopVerdict::Stalled { streak: 8 });
+}
+
+#[test]
+fn tool_guard_counts_afresh_after_a_reset() {
+    let mut g = ToolLoopGuard::new(ToolLoopLimits::default());
+    for _ in 0..2 {
+        act(&mut g, "list_dir", ".", "a b c");
+    }
+    g.reset();
+    assert_eq!(act(&mut g, "list_dir", ".", "a b c"), ToolLoopVerdict::Continue);
+    assert_eq!(act(&mut g, "list_dir", ".", "a b c"), ToolLoopVerdict::Nudge { count: 2 });
+}
+
+#[test]
+fn loop_switches_are_the_master_and_unattended_tasks_only_notice() {
+    use lu_core::loop_guard::ToolLoopMode;
+    assert_eq!(ToolLoopMode::from_setting(true, false), ToolLoopMode::Pause);
+    assert_eq!(ToolLoopMode::from_setting(true, true), ToolLoopMode::Notice);
+    assert_eq!(ToolLoopMode::from_setting(false, true), ToolLoopMode::Off);
+    assert_eq!(ToolLoopMode::from_setting(false, false), ToolLoopMode::Off);
 }
 
 #[test]

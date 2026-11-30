@@ -26,6 +26,7 @@ use std::{
 };
 
 use catalog::{find_gguf, sibling_projector, Catalog, ModelEntry, ModelSettings};
+use lu_core::loop_guard::ToolLoopMode;
 use lu_core::{
     ansf::AnsfStore,
     ansf_live_chat::{LiveEvent, LiveKind},
@@ -566,6 +567,10 @@ fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, mode
     config.reasoning = reasoning_static(reasoning);
     config.images = images;
     config.context_tokens = model.settings.context;
+    // Loop protection: the two Settings switches (D8). No task here is
+    // unattended yet, so a stuck turn pauses for the user (D7).
+    config.tool_loop = ToolLoopMode::from_setting(switch_on(base, "loop_guard_tools"), false);
+    config.token_loop = switch_on(base, "loop_guard_tokens");
     // Pause and ask: the user has APPROVAL_SECONDS to answer, or the turn ends.
     let approve_chat = chat.to_owned();
     let approve_cancel = cancel.clone();
@@ -603,7 +608,33 @@ fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, mode
         let _ = app.emit("chat-event", json!({"chat": approve_chat, "type": "approval-done", "id": id, "answer": answer}));
         ok
     };
-    let lp = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: Some(&base.environment), profile: None, config, cancel, approve: Some(&approve), web: None, links: Default::default() };
+    // Stuck: show why and wait, with no time limit, for Continue or Stop.
+    let pause_chat = chat.to_owned();
+    let pause_cancel = cancel.clone();
+    let pause = move |why: &str| -> bool {
+        let id = new_id('h');
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut a) = APPROVALS.lock() {
+            a.insert(id.clone(), tx);
+        }
+        let _ = app.emit("chat-event", json!({"chat": pause_chat, "type": "stuck", "id": id, "reason": why}));
+        let answer = loop {
+            if pause_cancel.is_cancelled() {
+                break "stopped".to_owned();
+            }
+            match rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(a) => break a,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => break "stopped".to_owned(),
+            }
+        };
+        if let Ok(mut a) = APPROVALS.lock() {
+            a.remove(&id);
+        }
+        let _ = app.emit("chat-event", json!({"chat": pause_chat, "type": "approval-done", "id": id, "answer": answer}));
+        answer == "continue"
+    };
+    let lp = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: Some(&base.environment), profile: None, config, cancel, approve: Some(&approve), pause: Some(&pause), web: None, links: Default::default() };
     let chat_id = chat.to_owned();
     if let Ok(mut l) = LIVE.lock() {
         l.insert(chat_id.clone(), String::new());
@@ -623,6 +654,7 @@ fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, mode
                     Some(f) => json!({"chat": chat_id, "type": "held", "folder": f, "text": format!("{what} needs a folder Lu has not been allowed to work in: {f}")}),
                     None => json!({"chat": chat_id, "type": "held", "text": format!("{what} was not done: it came after reading outside content.")}),
                 },
+                ChatEvent::LoopNotice { reason } => json!({"chat": chat_id, "type": "note", "text": format!("Lu told the model to try a different approach: {reason}.")}),
                 ChatEvent::Done => json!({"chat": chat_id, "type": "done"}),
             };
             let _ = app.emit("chat-event", payload);
@@ -735,7 +767,7 @@ fn stop_chat(chat: String) -> R<()> {
 /// The user's answer to an approval: `once`, `always` or `deny`.
 #[tauri::command]
 fn answer_approval(id: String, choice: String) -> R<()> {
-    if !matches!(choice.as_str(), "once" | "always" | "deny") {
+    if !matches!(choice.as_str(), "once" | "always" | "deny" | "continue" | "stop") {
         return Err("unknown answer".into());
     }
     let tx = APPROVALS.lock().map_err(s)?.get(&id).cloned().ok_or("This question is no longer waiting.")?;
@@ -1035,7 +1067,22 @@ fn rollback_engine(app: State<App>, variant: String) -> R<String> {
 
 #[tauri::command]
 fn app_settings(app: State<App>) -> R<Value> {
-    Ok(json!({"workspace": app.base.workspace().to_string_lossy(), "data": app.base.data.to_string_lossy(), "allowed": app.base.catalog.allowed_folders()}))
+    Ok(json!({"workspace": app.base.workspace().to_string_lossy(), "data": app.base.data.to_string_lossy(), "allowed": app.base.catalog.allowed_folders(),
+        "loop_guard_tools": switch_on(app.base, "loop_guard_tools"), "loop_guard_tokens": switch_on(app.base, "loop_guard_tokens")}))
+}
+/// A Settings switch that is on unless the user turned it off.
+fn switch_on(base: &Base, key: &str) -> bool {
+    base.catalog.setting(key).as_deref() != Some("off")
+}
+/// Turn one of the two loop-protection switches on or off (D8).
+#[tauri::command]
+fn set_loop_guard(app: State<App>, which: String, on: bool) -> R<()> {
+    let key = match which.as_str() {
+        "tools" => "loop_guard_tools",
+        "tokens" => "loop_guard_tokens",
+        _ => return Err("unknown switch".into()),
+    };
+    app.base.catalog.set_setting(key, if on { "on" } else { "off" })
 }
 // ---------------------------------------------------------------- commands: DX
 
@@ -1180,7 +1227,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             library, new_chat, rename_chat, delete_chat, new_folder, rename_folder, delete_folder, move_chat, search_chats, chat_messages, trash, restore_chat, erase_chat, send_message, chat_live, stop_chat, answer_approval,
             model_status, load_model, unload_model, models, save_model_settings, rename_model, remove_model, delete_model, import_model, scan_models,
-            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
+            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
         ])
         .run(tauri::generate_context!())
         .expect("Lu failed to start");

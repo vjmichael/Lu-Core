@@ -31,7 +31,7 @@ use crate::archive::ArchiveLimits;
 use crate::engines::{ChatMessage, ChatOptions, EngineError, LlamaServer, ToolCall, ToolSpec};
 use crate::environment::EnvironmentStore;
 use crate::files::{Call, Content, FileAccess, FileError, ReadResult, WriteMode, WriteRequest};
-use crate::loop_guard::{ToolLoopGuard, ToolLoopLimits, ToolLoopVerdict};
+use crate::loop_guard::{ToolLoopGuard, ToolLoopLimits, ToolLoopMode, ToolLoopVerdict};
 use crate::memory::MemoryInjector;
 use crate::model_json_boundary::parse_model_boundary;
 use crate::office;
@@ -58,6 +58,9 @@ pub enum ChatEvent {
     /// An action is waiting for the user's approval. `folder` is set when
     /// the action was outside the folders Lu may work in.
     Held { what: String, reason: String, folder: Option<String> },
+    /// The loop guard saw the turn looking stuck and told the model to try
+    /// something else (unattended mode: the turn goes on).
+    LoopNotice { reason: String },
     /// The turn ended (the answer is in the outcome).
     Done,
 }
@@ -72,8 +75,8 @@ pub struct ChatConfig {
     pub history_messages: usize,
     /// Characters for the memory block.
     pub memory_budget: usize,
-    /// Model replies per user turn (each tool round is one). A safety
-    /// ceiling only: the loop guard stops turns that stop making progress.
+    /// Model replies before Lu checks in with the user (each tool round is
+    /// one). A pause, not a stop; none with the tool-loop switch off.
     pub max_rounds: u32,
     pub max_tokens: u32,
     pub temperature: Option<f32>,
@@ -87,6 +90,11 @@ pub struct ChatConfig {
     pub images: Vec<String>,
     /// The model's context size in tokens; each request is kept inside it.
     pub context_tokens: u32,
+    /// Tool-call loop protection (Settings switch and task override).
+    pub tool_loop: ToolLoopMode,
+    /// Token loop protection: cut a reply (or its thinking) that repeats
+    /// itself. The Settings switch; on by default.
+    pub token_loop: bool,
 }
 impl ChatConfig {
     pub fn new(workspace: &Path) -> Self {
@@ -104,6 +112,8 @@ impl ChatConfig {
             reasoning: None,
             images: Vec::new(),
             context_tokens: 16_384,
+            tool_loop: ToolLoopMode::Pause,
+            token_loop: true,
         }
     }
 }
@@ -216,6 +226,9 @@ pub struct Approval {
 }
 /// Asks the user and waits: true means go ahead.
 pub type Approver<'a> = dyn Fn(&Approval) -> bool + 'a;
+/// The turn looks stuck: shows the user why and waits for Continue (true)
+/// or Stop (false).
+pub type Pauser<'a> = dyn Fn(&str) -> bool + 'a;
 
 /// One conversation's loop. Holds references to Lu's parts; cheap to make.
 pub struct ChatLoop<'a> {
@@ -233,6 +246,9 @@ pub struct ChatLoop<'a> {
     /// allowed ones: `approve(what, folder)`. `None` (or a no) ends the turn
     /// at that action; without an approver the model is told it was held.
     pub approve: Option<&'a Approver<'a>>,
+    /// Pauses a turn that looks stuck until the user answers. Without one
+    /// (tests, tools with nobody to ask) a stuck turn in Pause mode ends.
+    pub pause: Option<&'a Pauser<'a>>,
     /// Web access (`None`: the public web through DuckDuckGo).
     pub web: Option<&'a Web>,
     /// Addresses the model was shown this turn (results, page links); they
@@ -370,13 +386,40 @@ impl<'a> ChatLoop<'a> {
         };
         tools.extend(shown.iter().map(utility_tool));
 
+        let mode = self.config.tool_loop;
         let mut guard = ToolLoopGuard::new(ToolLoopLimits::default());
         let mut actions = 0u32;
         let mut stopped = None;
         let mut answer = String::new();
         let mut speed = None;
         let you_stopped = "you stopped it".to_owned();
-        for round in 0..self.config.max_rounds {
+        // Stuck: the model is told; then, by mode, the user decides
+        // (Some(stop reason) if they said Stop) or the turn simply goes on.
+        let check_in = |why: &str, on_event: &mut dyn FnMut(ChatEvent)| -> Option<String> {
+            match mode {
+                ToolLoopMode::Off => None,
+                ToolLoopMode::Notice => {
+                    on_event(ChatEvent::LoopNotice { reason: why.to_owned() });
+                    None
+                }
+                ToolLoopMode::Pause => match self.pause {
+                    Some(p) if p(why) => None,
+                    Some(_) => Some(format!("{why}; you chose to stop")),
+                    None => Some(format!("{why}, and nobody was there to say continue")),
+                },
+            }
+        };
+        let notice = "\n\n[Lu: nothing new came from the last actions. Try a different approach; do not repeat the same request.]";
+        let mut round = 0u32;
+        let mut ceiling = self.config.max_rounds.max(1);
+        loop {
+            if mode != ToolLoopMode::Off && round == ceiling {
+                if let Some(why) = check_in(&format!("the turn reached {round} model replies"), on_event) {
+                    stopped = Some(why);
+                    break;
+                }
+                ceiling += self.config.max_rounds.max(1);
+            }
             if self.cancel.is_cancelled() {
                 stopped = Some(you_stopped.clone());
                 break;
@@ -386,7 +429,7 @@ impl<'a> ChatLoop<'a> {
             // output, then leave out the oldest history.
             let reply_room = (self.config.context_tokens / 4).clamp(1024, self.config.max_tokens.max(1024));
             fit_context(&mut messages, &mut history_end,self.config.context_tokens.saturating_sub(reply_room + tool_tokens(&tools)) as usize);
-            let options = ChatOptions { max_tokens: reply_room.min(self.config.max_tokens), temperature: self.config.temperature, top_p: self.config.top_p, reasoning: self.config.reasoning };
+            let options = ChatOptions { max_tokens: reply_room.min(self.config.max_tokens), temperature: self.config.temperature, top_p: self.config.top_p, reasoning: self.config.reasoning, stop_loops: self.config.token_loop };
             let reply = engine.chat_with_stop(&messages, &tools, &options, Some(self.cancel.flag()), &mut on_text)?;
             speed = reply.tokens_per_second.or(speed);
             if reply.finish_reason == "stopped" {
@@ -414,8 +457,11 @@ impl<'a> ChatLoop<'a> {
             let mut halt = None;
             for call in &reply.tool_calls {
                 actions += 1;
-                if let ToolLoopVerdict::TooManyActions { count } = guard.observe(&call.name, &call.arguments) {
-                    halt = Some(format!("the turn reached {count} actions, so Lu stopped it"));
+                if mode != ToolLoopMode::Off && halt.is_none() {
+                    if let ToolLoopVerdict::TooManyActions { count } = guard.observe(&call.name, &call.arguments) {
+                        halt = check_in(&format!("the turn reached {count} actions"), on_event);
+                        guard.reset();
+                    }
                 }
                 if halt.is_none() && self.cancel.is_cancelled() {
                     halt = Some(you_stopped.clone());
@@ -427,19 +473,26 @@ impl<'a> ChatLoop<'a> {
                     if end.is_some() {
                         halt = end;
                     }
-                    // Progress, not repetition, decides: the same request with
-                    // the same answer is pointed out once, then stops the turn.
-                    match guard.result(&call.name, &call.arguments, &text) {
-                        ToolLoopVerdict::Nudge { count } => text.push_str(&format!(
-                            "\n\n[Lu: you made this exact request {count} times and got this same result each time; nothing changed. Use it, or try a different step.]"
-                        )),
-                        ToolLoopVerdict::NoProgress { count } => {
-                            halt.get_or_insert(format!("the model asked for the same thing {count} times and got the same answer each time, so Lu stopped the turn"));
+                    // Progress, not repetition, decides (D7): the same request
+                    // with the same answer is pointed out; if it goes on, the
+                    // model is told to change approach and the user decides.
+                    let stuck = match if mode == ToolLoopMode::Off { ToolLoopVerdict::Continue } else { guard.result(&call.name, &call.arguments, &text) } {
+                        ToolLoopVerdict::Nudge { count } => {
+                            text.push_str(&format!(
+                                "\n\n[Lu: you made this exact request {count} times and got this same result each time; nothing changed. Use it, or try a different step.]"
+                            ));
+                            None
                         }
-                        ToolLoopVerdict::Stalled { streak } => {
-                            halt.get_or_insert(format!("the last {streak} actions found nothing new, so Lu stopped the turn"));
+                        ToolLoopVerdict::NoProgress { count } => Some(format!("the model asked for the same thing {count} times and got the same answer each time")),
+                        ToolLoopVerdict::Stalled { streak } => Some(format!("the last {streak} actions found nothing new")),
+                        _ => None,
+                    };
+                    if let Some(why) = stuck {
+                        text.push_str(notice);
+                        guard.reset();
+                        if halt.is_none() {
+                            halt = check_in(&why, on_event);
                         }
-                        _ => {}
                     }
                     text
                 };
@@ -451,9 +504,7 @@ impl<'a> ChatLoop<'a> {
                 stopped = Some(why);
                 break;
             }
-            if round + 1 == self.config.max_rounds {
-                stopped = Some(format!("the turn reached {} model replies, so Lu stopped it", self.config.max_rounds));
-            }
+            round += 1;
         }
         if answer.trim().is_empty() {
             answer = match &stopped {

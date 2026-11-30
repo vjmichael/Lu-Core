@@ -152,6 +152,10 @@ fn chat(s: &mut std::net::TcpStream, body: &[u8]) {
     if let Some(next) = second {
         content = next;
     }
+    // "AGAIN TOOL:..": a stuck model asks for the same thing (up to 30 times).
+    if user.contains("AGAIN") && last["role"] == "tool" && results_since < 30 {
+        content = user.clone();
+    }
     if last["role"] == "tool" && !content.contains("TOOL:") {
         let short: String = content.chars().take(60).collect();
         for piece in ["Tool ", "said: ", &short] {

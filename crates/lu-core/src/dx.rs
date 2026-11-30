@@ -1121,7 +1121,7 @@ impl DxStore {
         let backend = format!("{} {}", server.build.variant.as_str(), server.build.version);
         let checker_name = checker.name();
         let system = "You are a helpful assistant. Answer briefly.";
-        let options = ChatOptions { max_tokens: 1024, temperature: Some(0.0), top_p: None, reasoning: Some("off") };
+        let options = ChatOptions { max_tokens: 1024, temperature: Some(0.0), top_p: None, reasoning: Some("off"), stop_loops: true };
         let mut results: Vec<(String, TaskResult)> = Vec::new();
         for q in &set.questions {
             // A fresh record holding the earlier conversation, then the question.
