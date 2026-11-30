@@ -437,3 +437,18 @@ fn real_trending_and_card() {
     let card = hub.model_card("unsloth/Qwen3.8-27B-GGUF", &r.revision).unwrap();
     println!("--- card {} chars\n{}", card.len(), card.chars().take(1200).collect::<String>());
 }
+
+#[test]
+fn model_card_links_and_entities() {
+    let md = r#"<p align="center"><a href="https://prism.ml">Prism ML Website</a> &nbsp;|&nbsp; <a href="https://x.org/paper.pdf">Whitepaper</a> &nbsp;|&nbsp; Demo &amp; Examples &#8212; ok</p>
+<a href="https://discord.gg/x"><img src="https://img.shields.io/badge.svg" alt="Discord"></a>
+<a href="javascript:alert(1)">bad</a>
+```
+keep &amp; as is
+```"#;
+    let c = lu_core::hf::clean_card(md, "https://huggingface.co/o/r/resolve/abc/");
+    assert!(c.contains("[Prism ML Website](https://prism.ml) | [Whitepaper](https://x.org/paper.pdf) | Demo & Examples — ok"), "{c}");
+    assert!(c.contains("![Discord](https://img.shields.io/badge.svg)") && !c.contains("](https://discord.gg/x)"), "{c}");
+    assert!(c.contains("bad") && !c.contains("javascript"), "{c}");
+    assert!(c.contains("keep &amp; as is"), "code stays as written: {c}");
+}

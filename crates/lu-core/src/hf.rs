@@ -340,6 +340,8 @@ pub fn clean_card(md: &str, resolve_base: &str) -> String {
     // Tags: <img> becomes a picture line, <br> a line break, others go.
     let mut out = String::with_capacity(s.len());
     let mut rest = s.as_str();
+    // Open <a href> links, closed as Markdown links: [text](address).
+    let mut links: Vec<Option<(String, usize)>> = Vec::new();
     while let Some(lt) = rest.find('<') {
         out.push_str(&rest[..lt]);
         let tail = &rest[lt..];
@@ -360,14 +362,33 @@ pub fn clean_card(md: &str, resolve_base: &str) -> String {
             };
             continue;
         }
-        if name == "img" {
-            let attr = |k: &str| {
-                let lower = tag.to_ascii_lowercase();
-                let i = lower.find(&format!("{k}="))?;
-                let v = tag[i + k.len() + 1..].trim_start();
-                let q = v.chars().next()?;
-                if q == '"' || q == '\'' { v[1..].split(q).next().map(str::to_owned) } else { v.split(|c: char| c.is_whitespace() || c == '/').next().map(str::to_owned) }
-            };
+        let attr = |k: &str| {
+            let lower = tag.to_ascii_lowercase();
+            let i = lower.find(&format!(" {k}=")).map(|i| i + 1).or_else(|| lower.find(&format!("{k}=")))?;
+            let v = tag[i + k.len() + 1..].trim_start();
+            let q = v.chars().next()?;
+            if q == '"' || q == '\'' { v[1..].split(q).next().map(str::to_owned) } else { v.split(|c: char| c.is_whitespace() || c == '/').next().map(str::to_owned) }
+        };
+        if name == "a" {
+            if tag.starts_with('/') {
+                if let Some(Some((href, at))) = links.pop() {
+                    // A link around a picture, or around nothing, keeps just its contents.
+                    let inner = out.get(at..).unwrap_or("");
+                    if inner.contains("![") || inner.trim().is_empty() {
+                        out.remove(at - 1);
+                    } else {
+                        out.push_str(&format!("]({href})"));
+                    }
+                }
+            } else {
+                // Only web addresses become links; the text stays either way.
+                let href = attr("href").map(|h| crate::web::entities(&h)).filter(|h| h.starts_with("https://") || h.starts_with("http://"));
+                links.push(href.map(|h| {
+                    out.push('[');
+                    (h, out.len())
+                }));
+            }
+        } else if name == "img" {
             if let Some(src) = attr("src").and_then(|v| abs(&v)) {
                 out.push_str(&format!("\n![{}]({src})\n", attr("alt").unwrap_or_default().replace(['[', ']', '\n'], " ").trim()));
             }
@@ -403,7 +424,21 @@ pub fn clean_card(md: &str, resolve_base: &str) -> String {
         if line.trim_start().starts_with("```") {
             fence = !fence;
         }
-        let line = if fence || line.trim_start().starts_with("```") { line } else { line.trim_start() };
+        let decoded;
+        let line = if fence || line.trim_start().starts_with("```") {
+            line
+        } else {
+            // Character references (&nbsp; &amp; &#8212; ...) as the characters.
+            let d = crate::web::entities(line.trim_start()).replace('\u{a0}', " ");
+            let mut one = String::with_capacity(d.len());
+            for ch in d.chars() {
+                if !(ch == ' ' && one.ends_with(' ')) {
+                    one.push(ch);
+                }
+            }
+            decoded = one;
+            decoded.as_str()
+        };
         if line.trim().is_empty() {
             blank += 1;
             if blank > 1 {

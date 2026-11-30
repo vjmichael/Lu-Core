@@ -146,13 +146,16 @@ async function files(r, into) {
   into.textContent = "";
   into.append(el("h2", { style: "margin:0 0 4px;font-size:17px;font-weight:600", text: info.repo }),
     el("div", { class: "muted", style: "margin-bottom:12px", text: `On Hugging Face · huggingface.co/${info.repo} · License: ${info.license}` }));
+  // The name and the two tabs stay put; only the tab's content scrolls.
+  into.classList.add("detail-fixed");
   const tabs = el("div", { class: "subtabs" });
-  const pane = el("div", {});
+  const pane = el("div", { class: "subpane scroll" });
   into.append(tabs, pane);
   const show = (t) => {
     fileTab = t;
     for (const b of tabs.children) b.classList.toggle("on", b.dataset.t === t);
     pane.textContent = "";
+    pane.scrollTop = 0;
     (t === "card" ? cardPane : filesPane)(info, pane);
   };
   for (const [t, label] of [["card", "Model card"], ["files", `Files (${info.choices.length})`]]) {
