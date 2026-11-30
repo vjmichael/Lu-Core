@@ -14,3 +14,4 @@ Checked 2026-11-23. Nothing was installed; everything required was already prese
 | Protobuf compiler | libprotoc 36.2 | No |
 | GitHub CLI | 2.103.2 | No |
 | NSIS 3.13 (makensis, C:\Program Files (x86)\NSIS; not on PATH) | Found 2026-11-24 when winget install NSIS.NSIS reported it already installed; used by scripts/build-installer.ps1 | No |
+| shiki 3.13.0 + esbuild 0.25.10 (npm) | Installed 2026-11-30 into a temp folder outside the clone only to bundle web/vendor/shiki/shiki.js; folder deleted afterwards; esbuild's install script was not run (npm blocked it; the platform binary package was enough) | No |

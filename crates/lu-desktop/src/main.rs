@@ -26,6 +26,7 @@ use std::{
 };
 
 use catalog::{find_gguf, sibling_projector, Catalog, ModelEntry, ModelSettings};
+use lu_core::code::{self, Pointer};
 use lu_core::loop_guard::ToolLoopMode;
 use lu_core::{
     ansf::AnsfStore,
@@ -235,7 +236,7 @@ enum Job {
     /// Load a model; `force` loads even when Lu measured it does not fit.
     Load(i64, bool),
     Unload,
-    Send { chat: String, text: String, attachments: Vec<String>, reasoning: Option<String> },
+    Send { chat: String, text: String, attachments: Vec<String>, pointers: Vec<Pointer>, reasoning: Option<String> },
     /// A benchmark on the loaded model: `speed` or `memory`.
     Bench(String),
 }
@@ -458,7 +459,7 @@ fn model_thread(app: AppHandle, base: &'static Base, status: Arc<Mutex<ModelStat
                     Err(e) => json!({"kind": kind, "error": e}),
                 });
             }
-            Job::Send { chat, text, attachments, reasoning } => {
+            Job::Send { chat, text, attachments, pointers, reasoning } => {
                 if let Ok(mut w) = WAITING.lock() {
                     if let Some(i) = w.iter().position(|c| *c == chat) {
                         w.remove(i);
@@ -479,7 +480,7 @@ fn model_thread(app: AppHandle, base: &'static Base, status: Arc<Mutex<ModelStat
                 if let Ok(mut c) = CURRENT.lock() {
                     *c = Some((chat.clone(), cancel.clone()));
                 }
-                let result = run_turn(&app, base, server, model, &chat, &text, &attachments, reasoning.as_deref(), cancel);
+                let result = run_turn(&app, base, server, model, &chat, &text, &attachments, &pointers, reasoning.as_deref(), cancel);
                 if let Ok(mut c) = CURRENT.lock() {
                     *c = None;
                 }
@@ -512,7 +513,7 @@ fn reasoning_static(r: Option<&str>) -> Option<&'static str> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, model: &ModelEntry, chat: &str, typed: &str, attachments: &[String], reasoning: Option<&str>, cancel: CancelToken) -> Result<(), String> {
+fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, model: &ModelEntry, chat: &str, typed: &str, attachments: &[String], pointers: &[Pointer], reasoning: Option<&str>, cancel: CancelToken) -> Result<(), String> {
     // Attached files stay where they are: the message names them (which also
     // lets Lu work in their folders for this message), and images are shown
     // to the model when it can see.
@@ -531,6 +532,13 @@ fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, mode
                 notes.push(format!("{a}: this model cannot see images, so it was not shown"));
             }
         }
+    }
+    // Code the user pointed at in the code view, with the lines they saw
+    // and a STALE note if the file changed since.
+    for p in pointers {
+        let current = std::fs::read_to_string(&p.path).ok();
+        text.push_str("\n\n");
+        text.push_str(&p.for_model(current.as_deref()));
     }
     if !attachments.is_empty() {
         text.push('\n');
@@ -552,7 +560,7 @@ fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, mode
     // Where Lu may work: the workspace, folders the user allowed before, and
     // folders the user names in this very message (their words are the OK).
     let mut roots = vec![workspace.clone()];
-    for p in base.catalog.allowed_folders().into_iter().chain(folders_named(text)).chain(attachments.iter().filter_map(|a| Path::new(a).parent().map(Path::to_path_buf))) {
+    for p in base.catalog.allowed_folders().into_iter().chain(folders_named(text)).chain(attachments.iter().chain(pointers.iter().map(|p| &p.path)).filter_map(|a| Path::new(a).parent().map(Path::to_path_buf))) {
         let p = std::fs::canonicalize(&p).map(|c| PathBuf::from(c.to_string_lossy().trim_start_matches(r"\\?\").to_owned())).unwrap_or(p);
         if !roots.contains(&p) {
             roots.push(p);
@@ -654,6 +662,7 @@ fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, mode
                     Some(f) => json!({"chat": chat_id, "type": "held", "folder": f, "text": format!("{what} needs a folder Lu has not been allowed to work in: {f}")}),
                     None => json!({"chat": chat_id, "type": "held", "text": format!("{what} was not done: it came after reading outside content.")}),
                 },
+                ChatEvent::FileTouched { path, changed } => json!({"chat": chat_id, "type": "file", "path": path, "changed": changed}),
                 ChatEvent::LoopNotice { reason } => json!({"chat": chat_id, "type": "note", "text": format!("Lu told the model to try a different approach: {reason}.")}),
                 ChatEvent::Done => json!({"chat": chat_id, "type": "done"}),
             };
@@ -736,9 +745,10 @@ fn erase_chat(app: State<App>, trash_id: String) -> R<()> {
     app.base.library.empty_trash_item(&trash_id).map_err(s)
 }
 #[tauri::command]
-fn send_message(handle: AppHandle, app: State<App>, chat: String, text: String, attachments: Option<Vec<String>>, reasoning: Option<String>) -> R<()> {
+fn send_message(handle: AppHandle, app: State<App>, chat: String, text: String, attachments: Option<Vec<String>>, pointers: Option<Vec<Pointer>>, reasoning: Option<String>) -> R<()> {
     let attachments = attachments.unwrap_or_default();
-    if text.trim().is_empty() && attachments.is_empty() {
+    let pointers = pointers.unwrap_or_default();
+    if text.trim().is_empty() && attachments.is_empty() && pointers.is_empty() {
         return Err("nothing to send".into());
     }
     let busy = app.status.lock().map_err(s)?.busy || !WAITING.lock().map_err(s)?.is_empty();
@@ -746,7 +756,7 @@ fn send_message(handle: AppHandle, app: State<App>, chat: String, text: String, 
     if busy {
         let _ = handle.emit("chat-event", json!({"chat": chat, "type": "queued"}));
     }
-    app.jobs.lock().map_err(s)?.send(Job::Send { chat, text, attachments, reasoning }).map_err(s)
+    app.jobs.lock().map_err(s)?.send(Job::Send { chat, text, attachments, pointers, reasoning }).map_err(s)
 }
 
 /// Stop the answer being written in a conversation (or its waiting message).
@@ -1084,6 +1094,139 @@ fn set_loop_guard(app: State<App>, which: String, on: bool) -> R<()> {
     };
     app.base.catalog.set_setting(key, if on { "on" } else { "off" })
 }
+// ---------------------------------------------------------------- commands: code view
+
+/// Folders the code view does not list (build output, caches, Git's own).
+const CODE_SKIP: [&str; 9] = [".git", "target", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".lu"];
+
+/// One folder's entries, folders first. Reading only; nothing changes.
+#[tauri::command]
+fn code_files(app: State<App>, dir: Option<String>) -> R<Value> {
+    let dir = dir.map(PathBuf::from).unwrap_or_else(|| app.base.workspace());
+    let mut entries: Vec<(bool, String, String)> = std::fs::read_dir(&dir)
+        .map_err(s)?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let is_dir = e.file_type().ok()?.is_dir();
+            (!(is_dir && CODE_SKIP.contains(&name.as_str()))).then(|| (is_dir, name, e.path().to_string_lossy().into_owned()))
+        })
+        .collect();
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    let roots: Vec<String> = std::iter::once(app.base.workspace()).chain(app.base.catalog.allowed_folders()).map(|p| p.to_string_lossy().into_owned()).collect();
+    Ok(json!({
+        "dir": dir.to_string_lossy(),
+        "parent": dir.parent().map(|p| p.to_string_lossy().into_owned()),
+        "roots": roots,
+        "entries": entries.into_iter().take(2000).map(|(d, n, p)| json!({"name": n, "path": p, "dir": d})).collect::<Vec<_>>(),
+    }))
+}
+
+/// A file for the code view: its text, colouring language and definitions.
+#[tauri::command]
+fn code_open(path: String) -> R<Value> {
+    let p = PathBuf::from(&path);
+    let meta = std::fs::metadata(&p).map_err(|e| format!("{path}: {e}"))?;
+    if meta.len() > code::MAX_VIEW_BYTES {
+        return Err(format!("{} is larger than {} MB; the code view opens smaller files.", p.display(), code::MAX_VIEW_BYTES / 1024 / 1024));
+    }
+    let bytes = std::fs::read(&p).map_err(s)?;
+    if bytes.iter().take(8000).any(|b| *b == 0) {
+        return Err(format!("{} is not a text file.", p.display()));
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let symbols: Vec<Value> = code::symbols(&p, &text).into_iter().map(|s| json!({"name": s.name, "kind": s.kind, "start": s.start_line, "end": s.end_line})).collect();
+    Ok(json!({"path": path, "text": text, "lang": code::view_language(&p), "symbols": symbols, "sha256": code::sha256_hex(&bytes)}))
+}
+
+/// The conversation's checkpoints, newest first, each named by the message
+/// that asked for it.
+#[tauri::command]
+fn code_timeline(app: State<App>, chat: String) -> R<Value> {
+    let book = app.base.library.book(&chat).map_err(s)?;
+    let list = code::timeline(&book, &chat)?;
+    Ok(Value::Array(
+        list.into_iter()
+            .map(|c| {
+                let asked = book.authenticated_chat_turn(&chat, &c.turn_id).ok().flatten().map(|(t, _)| t).unwrap_or_default();
+                let asked: String = asked.lines().next().unwrap_or("").chars().take(120).collect();
+                json!({
+                    "turn": c.turn_id, "restore": c.is_restore, "asked": asked,
+                    "files": c.files.iter().map(|f| json!({"path": f.path, "made": f.before.is_none(), "removed": f.after.is_none(), "kept": f.snapshot_ref.is_some()})).collect::<Vec<_>>(),
+                })
+            })
+            .collect(),
+    ))
+}
+
+/// Put files back as they were before one answer: all of them, or one.
+/// The click is the user's instruction, recorded in the conversation (so
+/// the model knows), and the restore can itself be undone.
+#[tauri::command]
+fn code_restore(handle: AppHandle, app: State<App>, chat: String, turn: String, path: Option<String>) -> R<Value> {
+    if LIVE.lock().map_err(s)?.contains_key(&chat) {
+        return Err("Lu is still answering in this conversation. Stop it or wait, then restore.".into());
+    }
+    let base = app.base;
+    let book = base.library.book(&chat).map_err(s)?;
+    let checkpoint = code::timeline(&book, &chat)?.into_iter().find(|c| c.turn_id == turn).ok_or("That checkpoint is no longer in this conversation.")?;
+    let what = match &path {
+        Some(p) => Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.clone()),
+        None => format!("{} file{}", checkpoint.files.len(), if checkpoint.files.len() == 1 { "" } else { "s" }),
+    };
+    let text = format!("Restore {what} to how {} before the answer to: {}", if path.is_some() { "it was" } else { "they were" }, book.authenticated_chat_turn(&chat, &turn).ok().flatten().map(|(t, _)| t.lines().next().unwrap_or("").chars().take(120).collect::<String>()).unwrap_or_default());
+    base.library.note_message(&chat, "user", &text).map_err(s)?;
+    let user_turn = new_id('g');
+    book.append_host_chat_event(&chat, &LiveEvent { event_id: new_id('e'), kind: LiveKind::User, text: text.clone(), user_turn_id: Some(user_turn.clone()), legacy_turn_id: None, generation_id: None }).map_err(|e| format!("{e:?}"))?;
+    let rec = Recorder::new(&book, &base.journal, &chat);
+    let r = code::restore_checkpoint(&rec, &base.snapshots, &user_turn, &checkpoint, path.as_deref())?;
+    let name = |v: &[String]| v.iter().map(|p| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect::<Vec<_>>().join(", ");
+    let mut said = Vec::new();
+    if !r.restored.is_empty() {
+        said.push(format!("Put back: {}.", name(&r.restored)));
+    }
+    if !r.removed.is_empty() {
+        said.push(format!("Moved to Lu's trash (the answer had made them): {}.", name(&r.removed)));
+    }
+    if !r.unchanged.is_empty() {
+        said.push(format!("Already as before: {}.", name(&r.unchanged)));
+    }
+    for (p, e) in &r.failed {
+        said.push(format!("Not restored: {p} ({e})."));
+    }
+    said.push("This restore is a checkpoint too, so it can be undone from the code view.".into());
+    let summary = said.join("\n");
+    base.library.note_message(&chat, "assistant", &summary).map_err(s)?;
+    let _ = handle.emit("library-changed", ());
+    let _ = handle.emit("code-changed", json!({"chat": chat}));
+    Ok(json!({"summary": summary, "failed": r.failed.len()}))
+}
+
+/// The user pointed at lines in the code view: attach them to the next
+/// message of the conversation.
+#[tauri::command]
+fn code_point(handle: AppHandle, app: State<App>, chat: Option<String>, path: String, start: usize, end: usize) -> R<Value> {
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+    // Without a conversation (the next message starts one) there is no
+    // checkpoint to name yet.
+    let version = match &chat {
+        Some(c) => code::latest_checkpoint(&app.base.library.book(c).map_err(s)?, c, &path),
+        None => None,
+    };
+    let p = Pointer::new(Path::new(&path), &text, start, end, version);
+    let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let lines = if p.start_line == p.end_line { format!("{}", p.start_line) } else { format!("{}–{}", p.start_line, p.end_line) };
+    let label = match &p.symbol {
+        Some((n, _)) => format!("{name}:{lines} · {n}"),
+        None => format!("{name}:{lines}"),
+    };
+    let _ = handle.emit("pointer-added", json!({"chat": chat, "pointer": p, "label": label}));
+    if let Some(w) = handle.get_webview_window("main") {
+        let _ = w.set_focus();
+    }
+    Ok(json!({"label": label}))
+}
+
 // ---------------------------------------------------------------- commands: DX
 
 fn finding_json(f: &Finding) -> Value {
@@ -1185,6 +1328,7 @@ async fn open_window(handle: AppHandle, kind: String, tab: Option<String>) -> R<
         "models" => ("models", "Lu · Models", "models.html", 980.0, 680.0),
         "manager" => ("manager", "Lu · Conversations", "manager.html", 900.0, 640.0),
         "diagnostics" => ("diagnostics", "Lu · Diagnostics", "diagnostics.html", 900.0, 680.0),
+        "code" => ("code", "Lu · Code", "code.html", 1100.0, 760.0),
         _ => return Err("unknown window".into()),
     };
     if let Some(win) = handle.get_webview_window(label) {
@@ -1227,7 +1371,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             library, new_chat, rename_chat, delete_chat, new_folder, rename_folder, delete_folder, move_chat, search_chats, chat_messages, trash, restore_chat, erase_chat, send_message, chat_live, stop_chat, answer_approval,
             model_status, load_model, unload_model, models, save_model_settings, rename_model, remove_model, delete_model, import_model, scan_models,
-            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
+            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
         ])
         .run(tauri::generate_context!())
         .expect("Lu failed to start");

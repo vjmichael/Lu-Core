@@ -157,8 +157,10 @@ function drawAttach() {
   box.textContent = "";
   const list = attachments();
   for (const p of list) {
-    box.append(el("span", { class: "file-chip", title: p }, fileIcon(p), el("span", { class: "n", text: baseName(p) }),
-      el("button", { class: "x", title: "Remove", onclick: () => { list.splice(list.indexOf(p), 1); drawAttach(); } }, "×")));
+    const remove = el("button", { class: "x", title: "Remove", onclick: () => { list.splice(list.indexOf(p), 1); drawAttach(); } }, "×");
+    // Code pointed at in the code view.
+    if (typeof p === "object") box.append(el("span", { class: "file-chip pointer", title: `${p.pointer.path}\n${p.pointer.text.slice(0, 400)}` }, el("span", { text: "⌖" }), el("span", { class: "n", text: p.label }), remove));
+    else box.append(el("span", { class: "file-chip", title: p }, fileIcon(p), el("span", { class: "n", text: baseName(p) }), remove));
   }
   box.classList.toggle("hidden", !list.length);
 }
@@ -166,7 +168,7 @@ const baseName = (p) => p.split(/[\\/]/).pop();
 const fileIcon = (p) => el("span", { text: /\.(png|jpe?g|webp|gif|bmp)$/i.test(p) ? "🖼" : "📄" });
 
 async function openChat(id) {
-  if (state.current !== id) { saveDraft(); state.current = id; restoreDraft(); }
+  if (state.current !== id) { saveDraft(); state.current = id; restoreDraft(); window.__TAURI__?.event?.emit("code-chat", id)?.catch?.(() => {}); }
   const chat = state.chats.find((c) => c.id === id);
   $("#title").textContent = chat ? chat.title : "Conversation";
   const list = await call("chat_messages", { id });
@@ -308,7 +310,7 @@ async function send() {
   }
   await sendText(text, files);
 }
-const composed = (text, files) => (files.length ? `${text}\n${files.map((f) => `\n[Attached] ${f}`).join("")}` : text);
+const composed = (text, files) => (files.length ? `${text}\n${files.map((f) => (typeof f === "object" ? `\n[Pointed at] ${f.label}` : `\n[Attached] ${f}`)).join("")}` : text);
 async function sendText(text, files, queued = null) {
   if (!state.current && !queued) {
     state.current = await call("new_chat", { folder: null });
@@ -323,7 +325,9 @@ async function sendText(text, files, queued = null) {
   state.streams.set(chat, { text: "", items: [], body: body || undefined, waiting: false, user: text });
   setBusy();
   if (visible) scrollDown(true);
-  try { await call("send_message", { chat, text, attachments: files, reasoning: reasoningChoice() }); }
+  const paths = files.filter((f) => typeof f === "string");
+  const pointers = files.filter((f) => typeof f === "object").map((f) => f.pointer);
+  try { await call("send_message", { chat, text, attachments: paths, pointers, reasoning: reasoningChoice() }); }
   catch (e) { endStream(chat); toast(String(e)); }
 }
 
@@ -530,6 +534,14 @@ $("#new-folder").addEventListener("click", async () => {
 addEventListener("keydown", (e) => { if (e.ctrlKey && e.key.toLowerCase() === "n") { e.preventDefault(); newChat(); } });
 $("#open-models").addEventListener("click", () => call("open_window", { kind: "models" }));
 $("#open-manager").addEventListener("click", () => call("open_window", { kind: "manager" }));
+$("#open-code").addEventListener("click", () => call("open_window", { kind: "code", tab: state.current || null }).catch((e) => toast(String(e))));
+// Code pointed at in the code view goes with the next message.
+on("pointer-added", (ev) => {
+  const key = ev.chat || dkey();
+  if (!state.attach.has(key)) state.attach.set(key, []);
+  state.attach.get(key).push({ pointer: ev.pointer, label: ev.label });
+  if (key === dkey()) { drawAttach(); input.focus(); }
+});
 $("#title").addEventListener("dblclick", async () => {
   if (!state.current) return;
   const c = state.chats.find((x) => x.id === state.current);

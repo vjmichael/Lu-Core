@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <title>Lu · Code</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- Lu IDE phase 1: a read-only view of the code (Lu never edits here),
+       pointing at code for the next message, and the checkpoint timeline.
+       Syntax colours: Shiki 3.13.0 (MIT, vendor/shiki/LICENSE). -->
+  <div class="code-win">
+    <aside class="panel lit code-files">
+      <div class="code-roots"><select class="input" id="roots" title="Folder"></select></div>
+      <div class="scroll code-tree" id="tree"></div>
+    </aside>
+    <main class="panel code-main">
+      <div class="code-bar">
+        <div class="code-path" id="path">Pick a file, or ask Lu to work on one: this view follows it.</div>
+        <label class="code-follow" title="Show each file Lu reads or writes"><input type="checkbox" id="follow" checked> Follow Lu</label>
+      </div>
+      <div class="code-point hidden" id="point">
+        <span id="point-what"></span>
+        <button class="btn primary" id="point-go">Point at this</button>
+        <button class="btn ghost" id="point-clear">Clear</button>
+      </div>
+      <div class="code-body">
+        <div class="scroll code-view" id="view"></div>
+        <div class="scroll code-outline hidden" id="outline"></div>
+      </div>
+    </main>
+    <aside class="panel lit code-time">
+      <div class="code-time-head"><b>Checkpoints</b><span class="faint" id="chat-name"></span></div>
+      <div class="scroll" id="timeline"></div>
+    </aside>
+  </div>
+  <script type="module" src="code.js"></script>
+</body>
+</html>

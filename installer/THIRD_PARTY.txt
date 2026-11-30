@@ -10,5 +10,17 @@ AMD ROCm 10.0.0 runtime libraries for gfx120X (rocm-10.0.0-gfx120X):
   bundled\packs\rocm-10.0.0-gfx120X\share\doc and, after first start, in
   %LOCALAPPDATA%\Lu\engines\runtime\rocm-10.0.0-gfx120X\share\doc.
 
+Built into lu.exe and its windows:
+
+KaTeX 0.16.11 (math in replies) - MIT License, web\vendor\katex\LICENSE.
+
+Shiki 3.13.0 (syntax colours in the code view) - MIT License,
+  web\vendor\shiki\LICENSE; its grammars and themes keep their own
+  licences, listed at the end of web\vendor\shiki\shiki.js.
+
+tree-sitter 0.25 and the tree-sitter grammars for Rust, Python, C, C++,
+  Java, JavaScript and TypeScript (finding definitions in the code view)
+  - MIT License, https://github.com/tree-sitter.
+
 Each archive and file is checked against the SHA-256 that Lu pins
 (crates\lu-core\pins) before Lu uses it.

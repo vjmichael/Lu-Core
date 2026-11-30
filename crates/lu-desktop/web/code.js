@@ -1,0 +1,271 @@
+import { call, on, el, $, toast, confirmBox, applyTheme } from "./common.js";
+import { highlighter } from "./vendor/shiki/shiki.js";
+
+// Lu IDE phase 1. Read only: Lu writes the code, you watch and point.
+// - The view follows each file Lu reads or writes (switch off: Follow Lu).
+// - Click a line number (Shift+click for a range), select lines, or click a
+//   definition in the outline; "Point at this" attaches it to your next
+//   message, with the definition's name and the version you saw.
+// - Checkpoints: what each answer changed; Restore puts it back. A restore
+//   is a checkpoint too, so it can be undone.
+
+applyTheme();
+const T = window.__TAURI__;
+const state = {
+  chat: decodeURIComponent(location.hash.slice(1)) || null,
+  file: null, // { path, text, lang, symbols }
+  sel: null, // [first, last]
+  anchor: null,
+  roots: [],
+  dir: null,
+};
+let hl = null;
+const hlReady = highlighter().then((h) => (hl = h)).catch((e) => { console.error(e); });
+
+const baseName = (p) => p.split(/[\\/]/).pop();
+
+// ---------------------------------------------------------------- files
+
+async function listDir(dir, into, depth) {
+  let r;
+  try { r = await call("code_files", { dir }); } catch (e) { into.append(el("div", { class: "faint", style: "padding:4px 8px", text: String(e) })); return null; }
+  for (const e of r.entries) {
+    const row = el("div", { class: "code-entry " + (e.dir ? "dir" : "file"), style: `padding-left:${8 + depth * 14}px`, title: e.path }, el("span", { class: "i", text: e.dir ? "▸" : "" }), el("span", { text: e.name }));
+    row.dataset.path = e.path;
+    into.append(row);
+    if (e.dir) {
+      const kids = el("div", { class: "hidden" });
+      into.append(kids);
+      let loaded = false;
+      row.addEventListener("click", async () => {
+        const open = kids.classList.toggle("hidden") === false;
+        row.firstChild.textContent = open ? "▾" : "▸";
+        if (open && !loaded) { loaded = true; await listDir(e.path, kids, depth + 1); }
+      });
+    } else {
+      row.addEventListener("click", () => openFile(e.path));
+    }
+  }
+  return r;
+}
+
+async function showRoot(dir) {
+  state.dir = dir;
+  const tree = $("#tree");
+  tree.textContent = "";
+  const r = await listDir(dir, tree, 0);
+  if (!r) return;
+  if (!state.roots.length) {
+    state.roots = r.roots;
+    const sel = $("#roots");
+    for (const p of r.roots) sel.append(el("option", { value: p, text: p }));
+    sel.append(el("option", { value: "", text: "Another folder…" }));
+    sel.value = r.dir;
+  }
+}
+$("#roots").addEventListener("change", async (e) => {
+  let dir = e.target.value;
+  if (!dir) {
+    dir = prompt("Folder to show (read only):", state.dir || "");
+    if (!dir) { e.target.value = state.dir; return; }
+    if (![...e.target.options].some((o) => o.value === dir)) e.target.insertBefore(el("option", { value: dir, text: dir }), e.target.lastChild);
+    e.target.value = dir;
+  }
+  showRoot(dir);
+});
+
+function markTree(path) {
+  for (const r of document.querySelectorAll(".code-entry.file")) r.classList.toggle("on", r.dataset.path === path);
+}
+
+// ---------------------------------------------------------------- the view
+
+async function openFile(path, why) {
+  let f;
+  try { f = await call("code_open", { path }); } catch (e) { toast(String(e)); return; }
+  const same = state.file?.path === f.path;
+  const scroll = $("#view").scrollTop;
+  state.file = f;
+  if (!same) setSel(null);
+  $("#path").textContent = "";
+  $("#path").append(el("span", { class: "mono", text: f.path }));
+  if (why) $("#path").append(el("span", { class: "code-why", text: why }));
+  markTree(f.path);
+  await draw();
+  if (same) $("#view").scrollTop = scroll;
+  drawOutline();
+}
+
+function tokenLine(line) {
+  const row = el("span", { class: "code-text" });
+  for (const t of line) {
+    const s = el("span", { text: t.content });
+    const st = t.htmlStyle;
+    if (typeof st === "string") s.setAttribute("style", st);
+    else if (st) for (const [k, v] of Object.entries(st)) s.style.setProperty(k, v);
+    else if (t.color) s.style.color = t.color;
+    row.append(s);
+  }
+  return row;
+}
+
+async function draw() {
+  const f = state.file;
+  const view = $("#view");
+  view.textContent = "";
+  if (!f) return;
+  await hlReady;
+  let lines;
+  try {
+    if (hl && f.lang !== "text") lines = hl.codeToTokens(f.text, { lang: f.lang, themes: { light: "github-light", dark: "github-dark" } }).tokens;
+  } catch (e) { console.warn("no colours for", f.lang, e); }
+  if (!lines) lines = f.text.split("\n").map((l) => [{ content: l }]);
+  if (lines.length && f.text.endsWith("\n") && lines[lines.length - 1].every((t) => !t.content)) lines.pop();
+  const frag = document.createDocumentFragment();
+  lines.forEach((line, i) => {
+    const n = i + 1;
+    const num = el("span", { class: "code-num", text: String(n), title: "Click to point at this line (Shift+click for a range)" });
+    num.addEventListener("click", (e) => {
+      if (e.shiftKey && state.anchor) setSel([Math.min(state.anchor, n), Math.max(state.anchor, n)]);
+      else { state.anchor = n; setSel([n, n]); }
+    });
+    const row = el("div", { class: "code-line" }, num, tokenLine(line));
+    row.dataset.n = n;
+    frag.append(row);
+  });
+  view.append(frag);
+  paintSel();
+}
+
+// Selecting text in the code selects those lines.
+document.addEventListener("selectionchange", () => {
+  const s = document.getSelection();
+  if (!s || s.isCollapsed || !state.file) return;
+  const line = (node) => (node?.nodeType === 3 ? node.parentElement : node)?.closest?.(".code-line");
+  const a = line(s.anchorNode), b = line(s.focusNode);
+  if (!a || !b) return;
+  const x = +a.dataset.n, y = +b.dataset.n;
+  setSel([Math.min(x, y), Math.max(x, y)], true);
+});
+
+function symbolAt(first, last) {
+  const s = (state.file?.symbols || []).filter((d) => d.start <= first && last <= d.end);
+  return s.sort((a, b) => (a.end - a.start) - (b.end - b.start))[0] || null;
+}
+
+function setSel(sel, fromText = false) {
+  state.sel = sel;
+  if (!fromText) document.getSelection()?.removeAllRanges();
+  paintSel();
+  const bar = $("#point");
+  if (!sel || !state.file) { bar.classList.add("hidden"); return; }
+  const [a, b] = sel;
+  const sym = symbolAt(a, b);
+  const lines = a === b ? `line ${a}` : `lines ${a}–${b}`;
+  $("#point-what").textContent = `${baseName(state.file.path)}, ${lines}${sym ? ` · inside ${sym.kind} ${sym.name}` : ""}`;
+  bar.classList.remove("hidden");
+}
+function paintSel() {
+  for (const r of document.querySelectorAll(".code-line.sel")) r.classList.remove("sel");
+  if (!state.sel) return;
+  const [a, b] = state.sel;
+  for (let n = a; n <= b; n++) document.querySelector(`.code-line[data-n="${n}"]`)?.classList.add("sel");
+}
+
+$("#point-clear").addEventListener("click", () => setSel(null));
+$("#point-go").addEventListener("click", async () => {
+  if (!state.sel || !state.file) return;
+  try {
+    const r = await call("code_point", { chat: state.chat, path: state.file.path, start: state.sel[0], end: state.sel[1] });
+    toast(`Attached to your next message: ${r.label}`);
+    setSel(null);
+  } catch (e) { toast(String(e)); }
+});
+
+function drawOutline() {
+  const box = $("#outline");
+  box.textContent = "";
+  const syms = state.file?.symbols || [];
+  box.classList.toggle("hidden", !syms.length);
+  if (!syms.length) return;
+  box.append(el("div", { class: "faint code-outline-head", text: "In this file" }));
+  for (const s of syms) {
+    const depth = syms.filter((o) => o !== s && o.start <= s.start && s.end <= o.end).length;
+    box.append(el("div", { class: "code-sym", style: `padding-left:${6 + depth * 12}px`, title: `Lines ${s.start}–${s.end}. Click to select it.`, onclick: () => {
+      setSel([s.start, s.end]);
+      document.querySelector(`.code-line[data-n="${s.start}"]`)?.scrollIntoView({ block: "center" });
+    } }, el("span", { class: "k", text: s.kind }), el("span", { text: s.name })));
+  }
+}
+
+// ---------------------------------------------------------------- checkpoints
+
+async function drawTimeline() {
+  const box = $("#timeline");
+  box.textContent = "";
+  if (!state.chat) {
+    box.append(el("div", { class: "muted code-empty", text: "Open the code view from a conversation to see what its answers changed." }));
+    return;
+  }
+  let list;
+  try { list = await call("code_timeline", { chat: state.chat }); } catch (e) { box.append(el("div", { class: "notice", text: String(e) })); return; }
+  if (!list.length) {
+    box.append(el("div", { class: "muted code-empty", text: "No changes yet. Each answer that changes files becomes a checkpoint here." }));
+    return;
+  }
+  for (const c of list) {
+    const card = el("div", { class: "code-cp" + (c.restore ? " restore" : "") });
+    card.append(el("div", { class: "code-cp-q", text: c.restore ? "Restore" : (c.asked || "An answer") }));
+    for (const f of c.files) {
+      const what = f.made ? "made" : f.removed ? "removed" : "changed";
+      card.append(el("div", { class: "code-cp-f" },
+        el("span", { class: "code-cp-name", title: f.path, text: baseName(f.path), onclick: () => !f.removed && openFile(f.path) }),
+        el("span", { class: "faint", text: what }),
+        el("button", { class: "btn ghost code-cp-one", title: f.made ? "Move this file to Lu's trash" : "Put this file back as it was before", onclick: () => restore(c, f.path) }, "Restore")));
+    }
+    card.append(el("button", { class: "btn", style: "margin-top:6px", onclick: () => restore(c, null) }, c.files.length > 1 ? "Restore all" : "Restore"));
+    box.append(card);
+  }
+}
+
+async function restore(c, path) {
+  const what = path ? baseName(path) : `${c.files.length} file${c.files.length === 1 ? "" : "s"}`;
+  const ok = await confirmBox("Restore " + what + "?", `${path ? "It goes" : "They go"} back to how ${path ? "it was" : "they were"} before ${c.restore ? "this restore" : "this answer"}. Files the answer made go to Lu's trash. This restore is a checkpoint too, so you can undo it.`, "Restore", false);
+  if (!ok) return;
+  try {
+    const r = await call("code_restore", { chat: state.chat, turn: c.turn, path });
+    toast(r.summary.split("\n")[0], 6000);
+    if (state.file) openFile(state.file.path).catch(() => {});
+  } catch (e) { toast(String(e), 6000); }
+  drawTimeline();
+}
+
+// ---------------------------------------------------------------- events
+
+async function setChat(id) {
+  state.chat = id || null;
+  $("#chat-name").textContent = "";
+  if (state.chat) {
+    try {
+      const lib = await call("library");
+      const c = lib.chats.find((x) => x.id === state.chat);
+      $("#chat-name").textContent = c ? c.title : "";
+    } catch {}
+  }
+  drawTimeline();
+}
+
+on("open-tab", (id) => setChat(id));
+on("code-chat", (id) => { if (id !== state.chat) setChat(id); });
+on("code-changed", (ev) => { if (ev.chat === state.chat) drawTimeline(); });
+on("chat-event", (ev) => {
+  if (ev.chat !== state.chat) return;
+  if (ev.type === "file" && $("#follow").checked) openFile(ev.path, ev.changed ? "Lu just wrote this" : "Lu is reading this");
+  if (ev.type === "finished" || (ev.type === "file" && ev.changed)) drawTimeline();
+});
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme);
+window.addEventListener("storage", (e) => { if (e.key === "lu-theme") applyTheme(); });
+
+showRoot(undefined);
+setChat(state.chat);
+void T;
