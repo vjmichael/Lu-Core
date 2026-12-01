@@ -29,6 +29,7 @@ use catalog::{find_gguf, sibling_projector, Catalog, ModelEntry, ModelSettings};
 use lu_core::code::{self, Pointer};
 use lu_core::project;
 use lu_core::results;
+use lu_core::checkpoints;
 use lu_core::loop_guard::ToolLoopMode;
 use lu_core::{
     ansf::AnsfStore,
@@ -72,6 +73,8 @@ struct Base {
     overrides: project::Overrides,
     /// Run records, problems lists and failure counts (IDE-05).
     results: results::ResultStore,
+    /// Project checkpoint stores (IDE-06).
+    checkpoints: checkpoints::CheckpointStore,
 }
 const CONTROL: &str = "c-00000000000000000000000000000001";
 
@@ -96,6 +99,7 @@ impl Base {
             dx: DxStore::open(data)?,
             overrides: project::Overrides::open(&data.join("projects.sqlite"))?,
             results: results::ResultStore::open(&data.join("results.sqlite"))?,
+            checkpoints: checkpoints::CheckpointStore::open(&data.join("checkpoints")).map_err(|e| e.to_string())?,
             data: data.to_path_buf(),
         })
     }
@@ -653,10 +657,41 @@ fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, mode
         let _ = app.emit("chat-event", json!({"chat": pause_chat, "type": "approval-done", "id": id, "answer": answer}));
         answer == "continue"
     };
+    // A new user message lifts the no-ping-pong guard of automatic restore.
+    let managed = is_managed(base, &workspace);
+    if managed {
+        let _ = base.checkpoints.set_auto_guard(&workspace, false);
+    }
+    // IDE-06: a checkpoint before the turn's first change or command.
+    let batch_seq = std::cell::Cell::new(None::<i64>);
+    let batch_app = app.clone();
+    let batch_ws = workspace.clone();
+    let batch_label: String = typed.lines().next().unwrap_or("").chars().take(60).collect();
+    let before_batch = || {
+        if !managed {
+            return;
+        }
+        let ignore = project_profile_of(base, &batch_ws).ignore;
+        match base.checkpoints.create(&batch_ws, checkpoints::Kind::BeforeBatch, &format!("Before Lu's changes: {batch_label}"), "the first change or command of an answer", None, None, &ignore) {
+            Ok((cp, large)) => {
+                batch_seq.set(Some(cp.seq));
+                if let Ok(new) = base.checkpoints.newly_not_captured(&batch_ws, &large) {
+                    if !new.is_empty() {
+                        let _ = batch_app.emit("chat-event", json!({"chat": chat, "type": "note", "text": format!("Not kept in checkpoints (over 50 MB): {}. Restores leave these files alone.", new.join(", "))}));
+                    }
+                }
+                let _ = batch_app.emit("checkpoints-changed", json!({"root": batch_ws.to_string_lossy()}));
+            }
+            // Lu's own per-file snapshots still apply (IDE-02 section 9).
+            Err(e) => {
+                let _ = batch_app.emit("chat-event", json!({"chat": chat, "type": "note", "text": format!("The project checkpoint could not be made ({e}); Lu's own file snapshots still apply.")}));
+            }
+        }
+    };
     // The test and error pipeline sees each finished command.
     let results_app = app.clone();
     let results = move |done: &results::Finished, cwd: &Path, out: Option<&Path>| -> Option<String> { pipeline(&results_app, base, done, cwd, out) };
-    let lp = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: Some(&base.environment), profile: None, config, cancel, approve: Some(&approve), pause: Some(&pause), results: Some(&results), web: None, links: Default::default() };
+    let lp = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: Some(&base.environment), profile: None, config, cancel, approve: Some(&approve), pause: Some(&pause), results: Some(&results), web: None, links: Default::default(), before_batch: Some(&before_batch), batched: Default::default() };
     let chat_id = chat.to_owned();
     if let Ok(mut l) = LIVE.lock() {
         l.insert(chat_id.clone(), String::new());
@@ -696,6 +731,11 @@ fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, mode
     }
     let out = out?;
     base.library.note_message(chat, "assistant", &out.answer).map_err(|e| e.to_string())?;
+    // IDE-06 at the end of the turn: the large-change notice, then
+    // automatic restore if the project keeps getting worse.
+    if let Some(seq) = batch_seq.get() {
+        turn_end(app, base, chat, &workspace, seq, typed, out.stopped.as_deref() == Some("you stopped it"));
+    }
     let _ = app.emit("chat-event", json!({"chat": chat, "type": "finished", "speed": out.tokens_per_second, "stopped": out.stopped}));
     let _ = app.emit("library-changed", ());
     Ok(())
@@ -1285,6 +1325,144 @@ fn project_set(app: State<App>, root: String, folder: String, language: String, 
     app.base.overrides.set(Path::new(&root), &folder, &language, &field, value.as_deref())
 }
 
+// ---------------------------------------------------------------- checkpoints and automatic restore
+
+/// A project Lu manages: the folder holds a project it recognizes.
+fn is_managed(base: &Base, root: &Path) -> bool {
+    project_profile_of(base, root).components.iter().any(|c| !c.flags.iter().any(|f| f == "unsupported language"))
+}
+
+/// The end of a turn that changed a managed project (IDE-06 section 7).
+fn turn_end(app: &AppHandle, base: &Base, chat: &str, root: &Path, batch_seq: i64, user_text: &str, stopped_by_user: bool) {
+    let ignore = project_profile_of(base, root).ignore;
+    // Owner answer Q3: notify, never block, on a large rewrite.
+    if let Ok((share, changed, deleted)) = base.checkpoints.change_share_now(root, batch_seq, &ignore) {
+        if share > checkpoints::LARGE_CHANGE_SHARE || deleted > checkpoints::LARGE_DELETE_COUNT {
+            let _ = app.emit("chat-event", json!({"chat": chat, "type": "note", "text": format!("This answer changed {changed} files ({:.0} % of the project){}. The checkpoint before it is in the Code window if you want it back.", share * 100.0, if deleted > 0 { format!(", {deleted} of them deleted") } else { String::new() })}));
+        }
+    }
+    let _ = app.emit("checkpoints-changed", json!({"root": root.to_string_lossy()}));
+    // Automatic restore: never mid-turn (this is the turn's end), never
+    // when the user stopped it, never with automation off, never without a
+    // known-good state, never twice without a pass or a user message in
+    // between, never when the user said to keep going.
+    let streak = base.results.not_improving(root).unwrap_or(0);
+    let good = base.checkpoints.known_good(root).ok().flatten();
+    let decide = checkpoints::TurnEnd {
+        not_improving: streak,
+        has_known_good: good.is_some(),
+        guard: base.checkpoints.auto_guard(root).unwrap_or(true),
+        automation_on: automation_on(base, root),
+        stopped_by_user,
+        user_text,
+    };
+    if !checkpoints::should_auto_restore(&decide) {
+        return;
+    }
+    let Some(good) = good else { return };
+    let reason = format!("{streak} test runs or builds in a row did not get better");
+    let failed = match base.checkpoints.create(root, checkpoints::Kind::FailedAttempt, "Failed attempt (saved automatically)", &reason, None, None, &ignore) {
+        Ok((c, _)) => c,
+        Err(_) => return,
+    };
+    let Ok(r) = base.checkpoints.restore(root, good.seq, None, &reason, None, &ignore) else { return };
+    let _ = base.checkpoints.set_auto_guard(root, true);
+    let _ = base.results.reset_counter(root);
+    let files = r.changed.join(", ");
+    // The user: plainly, with a persistent Undo (owner answer Q5).
+    let _ = app.emit("chat-event", json!({"chat": chat, "type": "restored", "pre": r.pre_restore, "root": root.to_string_lossy(),
+        "text": format!("Lu put the project back to the last state where all tests passed, because {reason}. {} file{} changed. What the answer made is saved as \"Failed attempt\" in the Code window.", r.changed.len(), if r.changed.len() == 1 { "" } else { "s" })}));
+    // The model: a host message with the next turn.
+    let msg = format!(
+        "[Lu: automatic restore] The project was restored to the last state where all tests passed ({}), because {reason}. Your attempt is saved as checkpoint {} (\"Failed attempt\"); its changes can be read with the Code window's diff. These files changed and must be read again before editing: {}.{} Try a different approach.",
+        good.label, failed.seq, if files.is_empty() { "none" } else { &files },
+        if r.manifests_changed.is_empty() { String::new() } else { format!(" Dependency files changed ({}): the environment may need preparing again.", r.manifests_changed.join(", ")) }
+    );
+    let _ = base.library.note_message(chat, "user", &msg);
+    if let Ok(book) = base.library.book(chat) {
+        let _ = book.append_host_chat_event(chat, &LiveEvent { event_id: new_id('e'), kind: LiveKind::User, text: msg, user_turn_id: Some(new_id('g')), legacy_turn_id: None, generation_id: None });
+    }
+    let _ = app.emit("library-changed", ());
+    let _ = app.emit("checkpoints-changed", json!({"root": root.to_string_lossy()}));
+    thin_checkpoints(base, root);
+}
+
+/// Owner answer IDE-06 Q2: 5 GB per store or 10 % of free disk, whichever
+/// is smaller.
+fn thin_checkpoints(base: &Base, root: &Path) {
+    let free = lu_core::resources::measure(Some(&base.data)).disk_free_mib.map(|m| m * 1024 * 1024 / 10).unwrap_or(u64::MAX);
+    let cap = (5u64 * 1024 * 1024 * 1024).min(free);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let _ = base.checkpoints.thin(root, now, cap);
+}
+
+fn checkpoint_json(c: &checkpoints::Checkpoint) -> Value {
+    json!({"seq": c.seq, "kind": c.kind.as_str(), "label": c.label, "reason": c.reason, "files": c.files_changed, "run": c.run_id, "pinned": c.pinned, "at": c.at})
+}
+
+/// A project's history, newest first.
+#[tauri::command]
+fn project_checkpoints(app: State<App>, dir: Option<String>) -> R<Value> {
+    let root = dir.map(PathBuf::from).unwrap_or_else(|| app.base.workspace());
+    let list = app.base.checkpoints.list(&root).map_err(s)?;
+    Ok(json!({"root": root.to_string_lossy(), "managed": is_managed(app.base, &root), "checkpoints": list.iter().map(checkpoint_json).collect::<Vec<_>>()}))
+}
+
+/// The user restores the whole project, or some files, to a checkpoint.
+/// A click is the user's instruction: no confirmation is needed because it
+/// can be undone. The conversation is told which files changed.
+#[tauri::command]
+fn checkpoint_restore(handle: AppHandle, app: State<App>, dir: String, seq: i64, paths: Option<Vec<String>>, chat: Option<String>) -> R<Value> {
+    let base = app.base;
+    let root = PathBuf::from(&dir);
+    if let Some(ch) = &chat {
+        if LIVE.lock().map_err(s)?.contains_key(ch) {
+            return Err("Lu is answering in this conversation. Stop the answer, then restore.".into());
+        }
+    }
+    base.instruction(&format!("Restore {} in {dir} to checkpoint {seq}", paths.as_ref().map(|p| p.join(", ")).unwrap_or_else(|| "everything".into())))?;
+    let ignore = project_profile_of(base, &root).ignore;
+    let r = base.checkpoints.restore(&root, seq, paths.as_deref(), "the user clicked Restore", None, &ignore).map_err(s)?;
+    let _ = base.results.reset_counter(&root);
+    if let Some(ch) = &chat {
+        if !r.changed.is_empty() {
+            let msg = format!("[Lu: the user restored files] These files changed and must be read again before editing: {}.{}", r.changed.join(", "), if r.manifests_changed.is_empty() { String::new() } else { format!(" Dependency files changed ({}): the environment may need preparing again.", r.manifests_changed.join(", ")) });
+            let _ = base.library.note_message(ch, "user", &msg);
+            if let Ok(book) = base.library.book(ch) {
+                let _ = book.append_host_chat_event(ch, &LiveEvent { event_id: new_id('e'), kind: LiveKind::User, text: msg, user_turn_id: Some(new_id('g')), legacy_turn_id: None, generation_id: None });
+            }
+            let _ = handle.emit("library-changed", ());
+        }
+    }
+    let _ = handle.emit("checkpoints-changed", json!({"root": dir}));
+    let _ = handle.emit("code-changed", json!({"chat": chat}));
+    Ok(json!({"changed": r.changed, "pre": r.pre_restore, "manifests": r.manifests_changed}))
+}
+
+/// What a checkpoint changed (or how the project differs from it now).
+#[tauri::command]
+fn checkpoint_diff(app: State<App>, dir: String, seq: i64, now: bool) -> R<String> {
+    let root = PathBuf::from(&dir);
+    let ignore = project_profile_of(app.base, &root).ignore;
+    app.base.checkpoints.diff(&root, seq, now, &ignore).map_err(s)
+}
+
+#[tauri::command]
+fn checkpoint_pin(app: State<App>, dir: String, seq: i64, pinned: bool) -> R<()> {
+    app.base.checkpoints.pin(Path::new(&dir), seq, pinned).map_err(s)
+}
+
+/// The user saves a checkpoint now (pinned: never thinned).
+#[tauri::command]
+fn checkpoint_save(handle: AppHandle, app: State<App>, dir: String, label: Option<String>) -> R<Value> {
+    let root = PathBuf::from(&dir);
+    let ignore = project_profile_of(app.base, &root).ignore;
+    let label = format!("Saved by you{}", label.filter(|l| !l.trim().is_empty()).map(|l| format!(": {}", l.trim())).unwrap_or_default());
+    let (c, _) = app.base.checkpoints.create(&root, checkpoints::Kind::Manual, &label, "the user clicked Save checkpoint", None, None, &ignore).map_err(s)?;
+    let _ = handle.emit("checkpoints-changed", json!({"root": dir}));
+    Ok(checkpoint_json(&c))
+}
+
 // ---------------------------------------------------------------- test and error pipeline
 
 /// The project a command belongs to: the work folder when the command ran
@@ -1328,12 +1506,22 @@ fn pipeline(app: &AppHandle, base: &Base, done: &results::Finished, cwd: &Path, 
             d.push_str(&format!("Flaky (changed result with no file changed): {}. Do not chase these as real failures.\n", s.flaky.join(", ")));
         }
         if s.known_good {
+            known_good_checkpoint(app, base, &root, s.run_id, &profile.ignore);
             d.push_str("This full pass is now the project's known-good state.\n");
         } else if s.partial_pass {
             d.push_str("This was a partial test run: it does not make a known-good state.\n");
         }
     }
     Some(d)
+}
+
+/// A full pass: the state now is known-good (IDE-06), and automatic
+/// restore may act again.
+fn known_good_checkpoint(app: &AppHandle, base: &Base, root: &Path, run: i64, ignore: &[String]) {
+    if base.checkpoints.create(root, checkpoints::Kind::KnownGood, "All tests passed (known good)", "a full test run passed", None, Some(run), ignore).is_ok() {
+        let _ = base.checkpoints.set_auto_guard(root, false);
+        let _ = app.emit("checkpoints-changed", json!({"root": root.to_string_lossy()}));
+    }
 }
 
 /// The problems list of a project (the work folder by default).
@@ -1357,6 +1545,9 @@ fn problems(app: State<App>, dir: Option<String>) -> R<Value> {
 #[tauri::command]
 fn set_automation(app: State<App>, root: String, on: bool) -> R<()> {
     app.base.instruction(&format!("Turn IDE automation {} for {root}", if on { "on" } else { "off" }))?;
+    if !on {
+        let _ = app.base.results.reset_counter(Path::new(&root));
+    }
     app.base.catalog.set_setting(&format!("ide_off:{root}"), if on { "0" } else { "1" })
 }
 
@@ -1428,6 +1619,7 @@ fn run_tests(handle: AppHandle, app: State<App>, chat: Option<String>, root: Str
             let mut d = results::digest(&res, 4000, out_s.as_deref());
             if let Some(st) = standing {
                 if st.known_good {
+                    known_good_checkpoint(&handle, base, &root_p, st.run_id, &profile.ignore);
                     d.push_str("This full pass is now the project's known-good state.\n");
                 }
                 if !st.flaky.is_empty() {
@@ -1607,7 +1799,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             library, new_chat, rename_chat, delete_chat, new_folder, rename_folder, delete_folder, move_chat, search_chats, chat_messages, trash, restore_chat, erase_chat, send_message, chat_live, stop_chat, answer_approval,
             model_status, load_model, unload_model, models, save_model_settings, rename_model, remove_model, delete_model, import_model, scan_models,
-            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, project_profile, project_set, problems, set_automation, run_tests, stop_tests, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
+            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, project_profile, project_set, project_checkpoints, checkpoint_restore, checkpoint_diff, checkpoint_pin, checkpoint_save, problems, set_automation, run_tests, stop_tests, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
         ])
         .run(tauri::generate_context!())
         .expect("Lu failed to start");

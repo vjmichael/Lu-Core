@@ -237,6 +237,9 @@ pub type Approver<'a> = dyn Fn(&Approval) -> bool + 'a;
 pub type Pauser<'a> = dyn Fn(&str) -> bool + 'a;
 /// A command finished: the test and error pipeline (IDE-05) may return a
 /// digest (failures first) to put before the command's output.
+/// Called once per turn, before the first action that can change files
+/// (a write or a command): the IDE's BEFORE-BATCH checkpoint (IDE-06).
+pub type BatchHook<'a> = dyn Fn() + 'a;
 pub type ResultHook<'a> = dyn Fn(&crate::results::Finished, &Path, Option<&Path>) -> Option<String> + 'a;
 
 /// One conversation's loop. Holds references to Lu's parts; cheap to make.
@@ -266,6 +269,10 @@ pub struct ChatLoop<'a> {
     /// Addresses the model was shown this turn (results, page links); they
     /// may be followed even with a query string.
     pub links: std::cell::RefCell<std::collections::HashSet<String>>,
+    /// The checkpoint before this turn's first change or command.
+    pub before_batch: Option<&'a BatchHook<'a>>,
+    /// Whether this turn's batch was opened already.
+    pub batched: std::cell::Cell<bool>,
 }
 
 /// Rough token count of a message (about 3 characters per token; pictures
@@ -402,6 +409,7 @@ impl<'a> ChatLoop<'a> {
         };
         tools.extend(shown.iter().map(utility_tool));
 
+        self.batched.set(false);
         let mode = self.config.tool_loop;
         let mut guard = ToolLoopGuard::new(ToolLoopLimits::default());
         let mut actions = 0u32;
@@ -543,6 +551,15 @@ impl<'a> ChatLoop<'a> {
         let c = Call { call_id: format!("{}-{round}-{}", &turn_id[2..14], new_id('c')[2..].chars().take(12).collect::<String>()), turn_id: turn_id.to_owned() };
         let what = describe(&call.name, &args);
         on_event(ChatEvent::ActionStarted { tool: call.name.clone(), what: what.clone() });
+        // A write or a command opens the turn's batch: checkpoint first.
+        let may_change = matches!(call.name.as_str(), "write_file" | "run_command" | "lu_extract_archive")
+            || (call.name == "filesystem" && args.get("action").and_then(Value::as_str).is_some_and(|a| a != "list"))
+            || call.name.starts_with("lu_create");
+        if may_change && !self.batched.replace(true) {
+            if let Some(hook) = self.before_batch {
+                hook();
+            }
+        }
         let mut result = self.dispatch(&c, &call.name, &args);
         let mut end = None;
         // Held: pause the turn and ask the user, if Lu can.

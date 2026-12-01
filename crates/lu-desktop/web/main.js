@@ -364,6 +364,14 @@ function drawItem(s, it) {
     drawApproval(row, it);
   } else if (it.kind === "held") {
     const n = el("div", { class: "notice" }, el("div", { text: it.text }));
+    if (it.undo) {
+      const undo = el("button", { class: "btn", style: "margin-top:8px", onclick: async () => {
+        undo.disabled = true;
+        try { await call("checkpoint_restore", { dir: it.undo.root, seq: it.undo.pre, paths: null, chat: state.current }); undo.textContent = "Undone"; toast("The project is back as it was before the automatic restore."); }
+        catch (e) { undo.disabled = false; toast(String(e)); }
+      } }, "Undo the restore");
+      n.append(undo);
+    }
     if (it.folder) {
       const btn = el("button", { class: "btn primary", style: "margin-top:8px", onclick: async () => {
         btn.disabled = true;
@@ -446,6 +454,11 @@ on("chat-event", (ev) => {
     s.items.push(it);
     if (vis) { drawItem(s, it); scrollDown(true); }
     else toast("Lu paused an answer in another conversation: it looks stuck.", 6000);
+  } else if (ev.type === "restored") {
+    // Automatic restore: said plainly, with an Undo that stays (owner answer IDE-06 Q5).
+    const it = { kind: "held", text: ev.text, undo: { root: ev.root, pre: ev.pre } };
+    s.items.push(it);
+    if (vis) drawItem(s, it);
   } else if (ev.type === "approval-done") {
     const it = s.items.find((x) => x.id === ev.id);
     if (it) { it.answer = ev.answer; paintApproval(it); }

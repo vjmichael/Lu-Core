@@ -307,9 +307,82 @@ async function drawProject() {
 
 // ---------------------------------------------------------------- checkpoints
 
+// Two histories: the project's checkpoints (every answer's changes, test
+// passes, restores, your saves) and what this conversation changed.
+let timeTab = "project";
+for (const b of document.querySelectorAll(".code-tabs .subtab")) b.addEventListener("click", () => {
+  timeTab = b.dataset.t;
+  for (const x of document.querySelectorAll(".code-tabs .subtab")) x.classList.toggle("on", x === b);
+  drawTimeline();
+});
+
+const kindWords = { "before-batch": "Before Lu's changes", "known-good": "All tests passed", "pre-restore": "Before restore", "failed-attempt": "Failed attempt", restored: "Restored", manual: "Saved by you" };
+const ago = (s) => { const m = Math.round((Date.now() / 1000 - s) / 60); return m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : new Date(s * 1000).toLocaleDateString(); };
+
+async function drawProjectHistory(box) {
+  let r;
+  try { r = await call("project_checkpoints", { dir: state.dir || null }); } catch (e) { box.append(el("div", { class: "notice", text: String(e) })); return; }
+  const list = r.checkpoints;
+  const lastPre = list.find((c) => c.kind === "pre-restore");
+  box.append(el("div", { style: "display:flex;gap:6px;margin:0 0 8px;flex-wrap:wrap" },
+    el("button", { class: "btn ghost code-cp-one", title: "Keep the project as it is now; never thinned", onclick: async () => {
+      const label = await promptBox("Save checkpoint", "", "A name (optional)", "Save");
+      try { await call("checkpoint_save", { dir: r.root, label }); toast("Checkpoint saved."); drawTimeline(); } catch (e) { toast(String(e)); }
+    } }, "Save checkpoint"),
+    lastPre && list[0]?.kind === "restored" ? el("button", { class: "btn ghost code-cp-one", title: "Put back what was there before the last restore", onclick: () => projectRestore(r.root, lastPre.seq, null, "Undo the last restore") }, "Undo last restore") : null));
+  if (!list.length) {
+    box.append(el("div", { class: "muted code-empty", text: r.managed ? "No checkpoints yet. Lu makes one before each answer's first change or command." : "Lu keeps checkpoints for folders it recognizes as a project (see Project above)." }));
+    return;
+  }
+  for (const c of list) {
+    const card = el("div", { class: "code-cp" + (c.kind === "restored" || c.kind === "pre-restore" ? " restore" : "") + (c.kind === "known-good" ? " good" : "") });
+    card.append(el("div", { class: "code-cp-q", title: c.reason, text: c.label }));
+    card.append(el("div", { class: "faint", style: "font-size:12px;margin-bottom:6px", text: [kindWords[c.kind] !== c.label ? kindWords[c.kind] : null, ago(c.at), `${c.files} file${c.files === 1 ? "" : "s"} changed`, c.pinned ? "pinned" : null].filter(Boolean).join(" · ") }));
+    card.append(el("div", { style: "display:flex;gap:6px;flex-wrap:wrap" },
+      el("button", { class: "btn code-cp-one", onclick: () => projectRestore(r.root, c.seq, null, c.label) }, "Restore"),
+      el("button", { class: "btn ghost code-cp-one", title: "What this checkpoint changed", onclick: () => showDiff(r.root, c, false) }, "Changes"),
+      el("button", { class: "btn ghost code-cp-one", title: "How the project differs from this checkpoint now", onclick: () => showDiff(r.root, c, true) }, "Compare to now"),
+      el("button", { class: "btn ghost code-cp-one", title: c.pinned ? "Let it be thinned with age" : "Never thin this one", onclick: async () => { try { await call("checkpoint_pin", { dir: r.root, seq: c.seq, pinned: !c.pinned }); drawTimeline(); } catch (e) { toast(String(e)); } } }, c.pinned ? "Unpin" : "Pin")));
+    box.append(card);
+  }
+}
+
+// No confirmation: every restore can be undone (IDE-06 principle 7).
+async function projectRestore(root, seq, paths, what) {
+  try {
+    const r = await call("checkpoint_restore", { dir: root, seq, paths, chat: state.chat });
+    const n = r.changed.length;
+    toast(`Restored to “${what}”. ${n} file${n === 1 ? "" : "s"} changed.${r.manifests.length ? " Dependency files changed; the environment may need preparing again." : ""}`, 7000);
+    if (state.file) openFile(state.file.path).catch(() => {});
+  } catch (e) { toast(String(e), 7000); }
+  drawTimeline();
+  drawProblems();
+}
+
+// A read-only coloured diff in place of the code view.
+async function showDiff(root, c, now) {
+  let text;
+  try { text = await call("checkpoint_diff", { dir: root, seq: c.seq, now }); } catch (e) { toast(String(e)); return; }
+  state.file = null;
+  setSel(null);
+  $("#outline").classList.add("hidden");
+  $("#path").textContent = "";
+  $("#path").append(el("span", { text: now ? `How the project differs from “${c.label}” now` : `What changed in “${c.label}”` }));
+  const view = $("#view");
+  view.textContent = "";
+  if (!text.trim()) { view.append(el("div", { class: "muted", style: "padding:12px", text: "No differences." })); return; }
+  const frag = document.createDocumentFragment();
+  for (const line of text.split("\n")) {
+    const cls = line.startsWith("diff --git") ? "d-file" : line.startsWith("@@") ? "d-hunk" : line.startsWith("+") && !line.startsWith("+++") ? "d-add" : line.startsWith("-") && !line.startsWith("---") ? "d-del" : "";
+    frag.append(el("div", { class: "code-line diff " + cls }, el("span", { class: "code-text", text: line || " " })));
+  }
+  view.append(frag);
+}
+
 async function drawTimeline() {
   const box = $("#timeline");
   box.textContent = "";
+  if (timeTab === "project") { await drawProjectHistory(box); return; }
   if (!state.chat) {
     box.append(el("div", { class: "muted code-empty", text: "Open the code view from a conversation to see what its answers changed." }));
     return;
@@ -364,7 +437,8 @@ async function setChat(id) {
 
 on("open-tab", (id) => setChat(id));
 on("code-chat", (id) => { if (id !== state.chat) setChat(id); });
-on("code-changed", (ev) => { if (ev.chat === state.chat) drawTimeline(); });
+on("code-changed", (ev) => { if (ev.chat === state.chat || !ev.chat) drawTimeline(); });
+on("checkpoints-changed", () => { if (timeTab === "project") drawTimeline(); });
 on("chat-event", (ev) => {
   // Not tied to a conversation yet: take the one Lu is answering in.
   if (!state.chat && ev.chat) setChat(ev.chat);

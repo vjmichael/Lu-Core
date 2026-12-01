@@ -1353,6 +1353,20 @@ impl ResultStore {
         Ok(n)
     }
 
+    /// Counted runs in a row that did not improve, for automatic restore.
+    pub fn not_improving(&self, root: &Path) -> Result<u32, String> {
+        let conn = self.conn.lock().map_err(|_| "locked".to_string())?;
+        Ok(conn.query_row("SELECT not_improving FROM project_state WHERE root=?1", params![root.to_string_lossy()], |x| x.get(0)).optional().map_err(|e| e.to_string())?.unwrap_or(0))
+    }
+
+    /// Start counting again (after a restore, or when the user switched
+    /// automation off): IDE-06 section 7.2.
+    pub fn reset_counter(&self, root: &Path) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "locked".to_string())?;
+        conn.execute("UPDATE project_state SET not_improving=0, failing=0, last_fail_score=NULL, last_fail_set=NULL WHERE root=?1", params![root.to_string_lossy()]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     /// The last known-good run of the project, if any, and whether it had
     /// a flaky test.
     pub fn known_good(&self, root: &Path) -> Result<Option<(i64, bool)>, String> {

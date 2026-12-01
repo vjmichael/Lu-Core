@@ -56,7 +56,7 @@ macro_rules! lu {
         let work = $dir.join("work");
         let files = FileAccess::new(&rec, &snapshots, &gate, WorkingScope::new(std::slice::from_ref(&work)).unwrap(), SnapshotLimits::default());
         let runner = CommandRunner::new(&rec, &snapshots, &gate, SnapshotLimits::default(), &$dir.join("lu-data/runner")).unwrap();
-        let $chat = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: None, profile: None, config: ChatConfig::new(&work), cancel: Default::default(), approve: None, pause: None, results: None, web: None, links: Default::default() };
+        let $chat = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: None, profile: None, config: ChatConfig::new(&work), cancel: Default::default(), approve: None, pause: None, results: None, web: None, links: Default::default(), before_batch: None, batched: Default::default() };
     };
 }
 
@@ -447,6 +447,25 @@ fn a_finished_command_goes_through_the_result_pipeline() {
     assert_eq!(seen.len(), 1);
     assert_eq!((seen[0].1, seen[0].2), (Some(1), true), "{seen:?}");
     assert!(out.answer.contains("exit code 1") && out.answer.contains("DIGEST-FIRST"), "{}", out.answer);
+    let _ = book;
+    let _ = e.unload();
+}
+
+#[test]
+fn the_checkpoint_comes_once_before_the_first_change_not_for_reads() {
+    let dir = base("batch");
+    fs::write(dir.join("work/a.txt"), "x").unwrap();
+    let mut e = engine(&dir);
+    lu!(dir, chat, book);
+    let n = std::cell::Cell::new(0);
+    let hook = || n.set(n.get() + 1);
+    let chat = ChatLoop { before_batch: Some(&hook), ..chat };
+    chat.turn(&mut e, r#"TOOL:read_file:{"path":"a.txt"}"#, &mut |_| {}).unwrap();
+    assert_eq!(n.get(), 0, "reading changes nothing");
+    chat.turn(&mut e, r#"TOOL:write_file:{"path":"b.txt","content":"1"} then TOOL:run_command:{"command":"echo hi"}"#, &mut |_| {}).unwrap();
+    assert_eq!(n.get(), 1, "once per turn");
+    chat.turn(&mut e, r#"TOOL:run_command:{"command":"echo again"}"#, &mut |_| {}).unwrap();
+    assert_eq!(n.get(), 2, "a command opens the next turn's batch");
     let _ = book;
     let _ = e.unload();
 }

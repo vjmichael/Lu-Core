@@ -407,3 +407,10 @@ table.grid tr:hover td { background: var(--panel-2); }
 .code-problem .msg { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .code-problem .where { flex: none; font-family: var(--mono); font-size: 11.5px; }
 .code-problem.stale, .code-problem.external { opacity: .6; }
+.code-tabs { margin: 0 0 4px; }
+.code-cp.good { border-color: var(--ok); }
+.code-line.diff .code-text { padding-left: 12px; }
+.code-line.d-file { color: var(--ink); font-weight: 600; margin-top: 10px; }
+.code-line.d-hunk { color: var(--muted); }
+.code-line.d-add { background: rgba(63, 154, 107, .14); }
+.code-line.d-del { background: rgba(192, 71, 58, .12); }
