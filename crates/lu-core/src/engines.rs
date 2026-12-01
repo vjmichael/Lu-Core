@@ -1339,6 +1339,18 @@ pub struct LlamaServer {
     log_dir: PathBuf,
 }
 
+/// Whether the server on `port` accepts `key`. Lu picks a free port and
+/// then starts llama-server on it; another program can take the port in
+/// between, and its server must never be mistaken for Lu's. `agent` must
+/// return HTTP errors as responses (Lu's does): the status is read here.
+pub fn server_accepts_key(agent: &ureq::Agent, port: u16, key: &str) -> bool {
+    match agent.get(&format!("http://127.0.0.1:{port}/v1/models")).header("Authorization", &format!("Bearer {key}")).call() {
+        Ok(resp) => !matches!(resp.status().as_u16(), 401 | 403),
+        Err(ureq::Error::StatusCode(code)) => code != 401 && code != 403,
+        Err(_) => false,
+    }
+}
+
 fn free_port() -> std::io::Result<u16> {
     Ok(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
@@ -1407,11 +1419,7 @@ impl LlamaServer {
 
     /// Whether the server on `port` is this engine: it accepts Lu's key.
     fn owns(&self, port: u16, key: &str) -> bool {
-        match self.agent.get(&format!("http://127.0.0.1:{port}/v1/models")).header("Authorization", &format!("Bearer {key}")).call() {
-            Ok(_) => true,
-            Err(ureq::Error::StatusCode(code)) => code != 401 && code != 403,
-            Err(_) => false,
-        }
+        server_accepts_key(&self.agent, port, key)
     }
 
     fn start(&mut self, model: &str) -> Result<(), EngineError> {

@@ -102,6 +102,7 @@ fn main() {
             continue;
         }
         if auth != format!("bearer {}", key.to_ascii_lowercase()) {
+            eprintln!("lu-test: refused {} on port {port} (pid {}): another key", path, std::process::id());
             reply(&mut s, "401 Unauthorized", r#"{"error":{"message":"Invalid API Key"}}"#);
             continue;
         }

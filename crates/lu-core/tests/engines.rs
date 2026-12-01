@@ -643,3 +643,34 @@ fn an_installer_bundle_sets_up_engines_and_packs_without_the_network() {
 fn lu_named(_: &Lu, name: &str) -> Lu {
     lu(name)
 }
+
+/// Another program's server on the port Lu chose is never taken for Lu's
+/// engine (it refuses Lu's key). Lu's agent hands HTTP errors back as
+/// responses; an earlier check missed that and took any server as Lu's.
+#[test]
+fn a_server_that_refuses_lus_key_is_not_lus() {
+    use std::process::{Command, Stdio};
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let dir = std::env::temp_dir().join(format!("lu-owns-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("m.gguf");
+    std::fs::write(&model, lu_core::gguf::minimal("qwen3", "Tiny", 4096, 64)).unwrap();
+    let mut child = Command::new(SERVER)
+        .args(["--model", &model.to_string_lossy(), "--host", "127.0.0.1", "--port", &port.to_string(), "--api-key", "the-other-key"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(std::time::Duration::from_secs(5))).build().into();
+    let started = std::time::Instant::now();
+    while agent.get(&format!("http://127.0.0.1:{port}/health")).call().map(|r| r.status().as_u16()) .unwrap_or(0) != 200 {
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "the stand-in server did not start");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let mine = lu_core::engines::server_accepts_key(&agent, port, "the-other-key");
+    let theirs = lu_core::engines::server_accepts_key(&agent, port, "lus-key");
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(mine, "the right key is accepted");
+    assert!(!theirs, "a server that refuses Lu's key is not Lu's engine");
+}
