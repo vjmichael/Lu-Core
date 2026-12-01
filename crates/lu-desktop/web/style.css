@@ -414,3 +414,5 @@ table.grid tr:hover td { background: var(--panel-2); }
 .code-line.d-hunk { color: var(--muted); }
 .code-line.d-add { background: rgba(63, 154, 107, .14); }
 .code-line.d-del { background: rgba(192, 71, 58, .12); }
+.code-roots { display: flex; gap: 6px; align-items: center; }
+.code-roots select { flex: 1; min-width: 0; }

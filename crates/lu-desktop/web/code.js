@@ -37,16 +37,34 @@ async function listDir(dir, into, depth) {
       const kids = el("div", { class: "hidden" });
       into.append(kids);
       let loaded = false;
-      row.addEventListener("click", async () => {
+      const toggle = async () => {
         const open = kids.classList.toggle("hidden") === false;
         row.firstChild.textContent = open ? "▾" : "▸";
+        if (open) openDirs.add(e.path); else openDirs.delete(e.path);
         if (open && !loaded) { loaded = true; await listDir(e.path, kids, depth + 1); }
-      });
+      };
+      row.addEventListener("click", toggle);
+      if (openDirs.has(e.path)) { openDirs.delete(e.path); await toggle(); }
     } else {
       row.addEventListener("click", () => openFile(e.path));
     }
   }
   return r;
+}
+
+const openDirs = new Set(); // folders open in the tree, kept across refreshes
+let refreshing = null;
+// Draw the tree again, keeping open folders and the file shown.
+function refreshTree() {
+  clearTimeout(refreshing);
+  refreshing = setTimeout(async () => {
+    const tree = $("#tree");
+    const scroll = tree.scrollTop;
+    tree.textContent = "";
+    await listDir(state.dir, tree, 0);
+    tree.scrollTop = scroll;
+    if (state.file) markTree(state.file.path);
+  }, 150);
 }
 
 async function showRoot(dir) {
@@ -84,7 +102,22 @@ function markTree(path) {
 
 async function openFile(path, why) {
   let f;
-  try { f = await call("code_open", { path }); } catch (e) { toast(String(e)); return; }
+  try { f = await call("code_open", { path }); } catch (e) {
+    // A file a restore or the model removed: say so in the view.
+    if (/cannot find|not find|No such file|os error 2/i.test(String(e))) {
+      if (state.file?.path === path) {
+        state.file = null;
+        setSel(null);
+        $("#outline").classList.add("hidden");
+        $("#view").textContent = "";
+        $("#view").append(el("div", { class: "muted", style: "padding:12px", text: `${baseName(path)} no longer exists. It may have been undone or moved to Lu's trash; the histories on the right can bring it back.` }));
+      }
+      refreshTree();
+      return;
+    }
+    toast(String(e));
+    return;
+  }
   const same = state.file?.path === f.path;
   const scroll = $("#view").scrollTop;
   state.file = f;
@@ -357,6 +390,7 @@ async function projectRestore(root, seq, paths, what) {
   } catch (e) { toast(String(e), 7000); }
   drawTimeline();
   drawProblems();
+  refreshTree();
 }
 
 // A read-only coloured diff in place of the code view.
@@ -395,22 +429,32 @@ async function drawTimeline() {
   }
   for (const c of list) {
     const card = el("div", { class: "code-cp" + (c.restore ? " restore" : "") });
-    card.append(el("div", { class: "code-cp-q", text: c.restore ? "Restore" : (c.asked || "An answer") }));
+    card.append(el("div", { class: "code-cp-q", text: c.restore ? "You restored files" : (c.asked || "An answer") }));
+    const by = c.restore ? "this restore" : "this answer";
     for (const f of c.files) {
-      const what = f.made ? "made" : f.removed ? "removed" : "changed";
+      const what = f.made ? `made by ${by}` : f.removed ? `removed by ${by}` : `changed by ${by}`;
+      const undoTip = f.made ? `Undo: move this file to Lu's trash (it did not exist before ${by})` : f.removed ? `Undo: bring this file back` : `Undo: put this file back as it was before ${by}`;
       card.append(el("div", { class: "code-cp-f" },
         el("span", { class: "code-cp-name", title: f.path, text: baseName(f.path), onclick: () => !f.removed && openFile(f.path) }),
         el("span", { class: "faint", text: what }),
-        el("button", { class: "btn ghost code-cp-one", title: f.made ? "Move this file to Lu's trash" : "Put this file back as it was before", onclick: () => restore(c, f.path) }, "Restore")));
+        el("button", { class: "btn ghost code-cp-one", title: undoTip, onclick: () => restore(c, f.path) }, "Undo")));
     }
-    card.append(el("button", { class: "btn", style: "margin-top:6px", onclick: () => restore(c, null) }, c.files.length > 1 ? "Restore all" : "Restore"));
+    card.append(el("button", { class: "btn", style: "margin-top:6px", title: `Put every file back as it was before ${by}`, onclick: () => restore(c, null) }, c.restore ? "Undo this restore" : "Undo this answer"));
+    if (!c.restore) card.append(el("div", { class: "faint", style: "font-size:11.5px;margin-top:4px", text: "To go back to a version instead, use Project history." }));
     box.append(card);
   }
 }
 
 async function restore(c, path) {
-  const what = path ? baseName(path) : `${c.files.length} file${c.files.length === 1 ? "" : "s"}`;
-  const ok = await confirmBox("Restore " + what + "?", `${path ? "It goes" : "They go"} back to how ${path ? "it was" : "they were"} before ${c.restore ? "this restore" : "this answer"}. Files the answer made go to Lu's trash. This restore is a checkpoint too, so you can undo it.`, "Restore", false);
+  const by = c.restore ? "this restore" : "this answer";
+  const files = path ? c.files.filter((f) => f.path === path) : c.files;
+  const made = files.filter((f) => f.made).map((f) => baseName(f.path));
+  const back = files.filter((f) => !f.made).map((f) => baseName(f.path));
+  const lines = [];
+  if (back.length) lines.push(`Back to how they were before ${by}: ${back.join(", ")}.`);
+  if (made.length) lines.push(`${by.charAt(0).toUpperCase() + by.slice(1)} made ${made.join(", ")}, so ${made.length === 1 ? "it goes" : "they go"} to Lu's trash.`);
+  lines.push("This is recorded too, so you can undo it the same way.");
+  const ok = await confirmBox(c.restore ? "Undo this restore?" : path ? `Undo ${baseName(path)}?` : "Undo this answer?", lines.join(" "), "Undo", false);
   if (!ok) return;
   try {
     const r = await call("code_restore", { chat: state.chat, turn: c.turn, path });
@@ -418,6 +462,7 @@ async function restore(c, path) {
     if (state.file) openFile(state.file.path).catch(() => {});
   } catch (e) { toast(String(e), 6000); }
   drawTimeline();
+  refreshTree();
 }
 
 // ---------------------------------------------------------------- events
@@ -438,12 +483,14 @@ async function setChat(id) {
 on("open-tab", (id) => setChat(id));
 on("code-chat", (id) => { if (id !== state.chat) setChat(id); });
 on("code-changed", (ev) => { if (ev.chat === state.chat || !ev.chat) drawTimeline(); });
-on("checkpoints-changed", () => { if (timeTab === "project") drawTimeline(); });
+on("checkpoints-changed", () => { if (timeTab === "project") drawTimeline(); refreshTree(); });
+on("library-changed", () => refreshTree());
 on("chat-event", (ev) => {
   // Not tied to a conversation yet: take the one Lu is answering in.
   if (!state.chat && ev.chat) setChat(ev.chat);
   if (ev.chat !== state.chat) return;
   if (ev.type === "file" && $("#follow").checked) openFile(ev.path, ev.changed ? "Lu just wrote this" : "Lu is reading this");
+  if ((ev.type === "file" && ev.changed) || ev.type === "finished" || ev.type === "action-done") refreshTree();
   if (ev.type === "finished" || (ev.type === "file" && ev.changed)) drawTimeline();
   if (ev.type === "finished") drawProject();
 });
@@ -454,3 +501,4 @@ showRoot(undefined);
 setChat(state.chat);
 // Ask the main window which conversation is open (it answers with code-chat).
 if (!state.chat) T.event.emit("code-ask", null).catch(() => {});
+$("#refresh").addEventListener("click", () => { refreshTree(); drawProject(); drawTimeline(); });

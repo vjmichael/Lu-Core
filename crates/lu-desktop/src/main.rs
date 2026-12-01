@@ -1207,8 +1207,19 @@ fn code_open(path: String) -> R<Value> {
 fn code_timeline(app: State<App>, chat: String) -> R<Value> {
     let book = app.base.library.book(&chat).map_err(s)?;
     let list = code::timeline(&book, &chat)?;
+    // Generated files (caches, build output) are not shown: they are not
+    // what the answer did, and they come back on the next run anyway.
+    let generated = |path: &str| {
+        let parts: Vec<&str> = path.split(['/', '\\']).collect();
+        project::RECIPES.iter().flat_map(|r| r.ignore.iter()).any(|pat| parts.iter().any(|p| project::glob(pat, p)))
+    };
     Ok(Value::Array(
         list.into_iter()
+            .map(|mut c| {
+                c.files.retain(|f| !generated(&f.path));
+                c
+            })
+            .filter(|c| !c.files.is_empty())
             .map(|c| {
                 let asked = book.authenticated_chat_turn(&chat, &c.turn_id).ok().flatten().map(|(t, _)| t).unwrap_or_default();
                 let asked: String = asked.lines().next().unwrap_or("").chars().take(120).collect();
