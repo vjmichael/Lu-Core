@@ -1,0 +1,7 @@
+main.c:2:9: error: incompatible pointer to integer conversion initializing 'int' with an expression of type 'char[2]' [-Wint-conversion]
+    2 |     int x = "s";
+      |         ^   ~~~
+main.c:3:12: error: use of undeclared identifier 'y'
+    3 |     return y;
+      |            ^
+2 errors generated.

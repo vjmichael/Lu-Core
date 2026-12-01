@@ -28,6 +28,7 @@ use std::{
 use catalog::{find_gguf, sibling_projector, Catalog, ModelEntry, ModelSettings};
 use lu_core::code::{self, Pointer};
 use lu_core::project;
+use lu_core::results;
 use lu_core::loop_guard::ToolLoopMode;
 use lu_core::{
     ansf::AnsfStore,
@@ -69,6 +70,8 @@ struct Base {
     dx: DxStore,
     /// Build, test and run commands the user set for projects.
     overrides: project::Overrides,
+    /// Run records, problems lists and failure counts (IDE-05).
+    results: results::ResultStore,
 }
 const CONTROL: &str = "c-00000000000000000000000000000001";
 
@@ -92,6 +95,7 @@ impl Base {
             control,
             dx: DxStore::open(data)?,
             overrides: project::Overrides::open(&data.join("projects.sqlite"))?,
+            results: results::ResultStore::open(&data.join("results.sqlite"))?,
             data: data.to_path_buf(),
         })
     }
@@ -649,7 +653,10 @@ fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, mode
         let _ = app.emit("chat-event", json!({"chat": pause_chat, "type": "approval-done", "id": id, "answer": answer}));
         answer == "continue"
     };
-    let lp = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: Some(&base.environment), profile: None, config, cancel, approve: Some(&approve), pause: Some(&pause), web: None, links: Default::default() };
+    // The test and error pipeline sees each finished command.
+    let results_app = app.clone();
+    let results = move |done: &results::Finished, cwd: &Path, out: Option<&Path>| -> Option<String> { pipeline(&results_app, base, done, cwd, out) };
+    let lp = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: Some(&base.environment), profile: None, config, cancel, approve: Some(&approve), pause: Some(&pause), results: Some(&results), web: None, links: Default::default() };
     let chat_id = chat.to_owned();
     if let Ok(mut l) = LIVE.lock() {
         l.insert(chat_id.clone(), String::new());
@@ -669,7 +676,15 @@ fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, mode
                     Some(f) => json!({"chat": chat_id, "type": "held", "folder": f, "text": format!("{what} needs a folder Lu has not been allowed to work in: {f}")}),
                     None => json!({"chat": chat_id, "type": "held", "text": format!("{what} was not done: it came after reading outside content.")}),
                 },
-                ChatEvent::FileTouched { path, changed } => json!({"chat": chat_id, "type": "file", "path": path, "changed": changed}),
+                ChatEvent::FileTouched { path, changed } => {
+                    // Problems found in a file the model just changed are
+                    // out of date until a run covers them again.
+                    if changed {
+                        let _ = base.results.mark_stale(&workspace, std::slice::from_ref(&path));
+                        let _ = app.emit("problems-changed", json!({"root": workspace.to_string_lossy()}));
+                    }
+                    json!({"chat": chat_id, "type": "file", "path": path, "changed": changed})
+                }
                 ChatEvent::LoopNotice { reason } => json!({"chat": chat_id, "type": "note", "text": format!("Lu told the model to try a different approach: {reason}.")}),
                 ChatEvent::Done => json!({"chat": chat_id, "type": "done"}),
             };
@@ -1270,6 +1285,184 @@ fn project_set(app: State<App>, root: String, folder: String, language: String, 
     app.base.overrides.set(Path::new(&root), &folder, &language, &field, value.as_deref())
 }
 
+// ---------------------------------------------------------------- test and error pipeline
+
+/// The project a command belongs to: the work folder when the command ran
+/// inside it, else the folder it ran in.
+fn project_root_for(base: &Base, cwd: &Path) -> PathBuf {
+    let ws = base.workspace();
+    let plain = |p: &Path| PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\").to_lowercase());
+    if plain(cwd).starts_with(plain(&ws)) { ws } else { cwd.to_path_buf() }
+}
+
+/// IDE automation for a project (D5): on unless the user switched it off.
+fn automation_on(base: &Base, root: &Path) -> bool {
+    base.catalog.setting(&format!("ide_off:{}", root.to_string_lossy())).as_deref() != Some("1")
+}
+
+/// Understand a finished command in a managed project: record it, update
+/// the problems list and counts, and return the digest for the model.
+/// Nothing happens with automation off or outside a recognized project.
+fn pipeline(app: &AppHandle, base: &Base, done: &results::Finished, cwd: &Path, out: Option<&Path>) -> Option<String> {
+    let root = project_root_for(base, cwd);
+    if !automation_on(base, &root) {
+        return None;
+    }
+    let profile = project_profile_of(base, &root);
+    if profile.components.iter().all(|c| c.flags.iter().any(|f| f == "unsupported language")) {
+        return None;
+    }
+    let since = std::time::SystemTime::now() - Duration::from_millis(done.duration_ms + 2000);
+    let r = results::analyze(&root, done, &results::junit_reports(&root, since));
+    let full = profile.components.iter().any(|c| results::is_full_scope(done.command, &c.test));
+    let fp = results::fingerprint(&root, &profile.ignore);
+    let out_s = out.map(|p| p.to_string_lossy().into_owned());
+    let standing = base.results.record(&root, &r, full, &fp, out_s.as_deref()).ok();
+    let _ = app.emit("problems-changed", json!({"root": root.to_string_lossy()}));
+    if r.flags.iter().any(|f| f == "PARSE FALLBACK") {
+        return None;
+    }
+    let mut d = results::digest(&r, 3000, out_s.as_deref());
+    if let Some(s) = standing {
+        if !s.flaky.is_empty() {
+            d.push_str(&format!("Flaky (changed result with no file changed): {}. Do not chase these as real failures.\n", s.flaky.join(", ")));
+        }
+        if s.known_good {
+            d.push_str("This full pass is now the project's known-good state.\n");
+        } else if s.partial_pass {
+            d.push_str("This was a partial test run: it does not make a known-good state.\n");
+        }
+    }
+    Some(d)
+}
+
+/// The problems list of a project (the work folder by default).
+#[tauri::command]
+fn problems(app: State<App>, dir: Option<String>) -> R<Value> {
+    let root = dir.map(PathBuf::from).unwrap_or_else(|| app.base.workspace());
+    let list = app.base.results.problems(&root)?;
+    Ok(json!({
+        "root": root.to_string_lossy(),
+        "automation": automation_on(app.base, &root),
+        "problems": list.iter().map(|(p, run, test)| json!({
+            "file": p.file, "path": if p.file.is_empty() || p.external { None } else { Some(root.join(&p.file).to_string_lossy().into_owned()) },
+            "line": p.line, "column": p.column, "severity": p.severity.as_str(), "message": p.message, "source": p.source,
+            "external": p.external, "count": p.count, "caused": p.caused, "stale": p.stale, "run": run, "test": test,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+/// Turn IDE automation for a project on or off (D5): result processing,
+/// problems list, failure counting and automatic restore. Checkpoints stay.
+#[tauri::command]
+fn set_automation(app: State<App>, root: String, on: bool) -> R<()> {
+    app.base.instruction(&format!("Turn IDE automation {} for {root}", if on { "on" } else { "off" }))?;
+    app.base.catalog.set_setting(&format!("ide_off:{root}"), if on { "0" } else { "1" })
+}
+
+/// Test runs the user started, by id, so Stop works.
+static TEST_RUNS: Mutex<BTreeMap<String, CancelToken>> = Mutex::new(BTreeMap::new());
+/// Owner answer IDE-05 Q2: a user-click run ends after 60 minutes.
+const TEST_RUN_CAP: Duration = Duration::from_secs(60 * 60);
+
+/// Run a project's test command because the user clicked Run tests. The
+/// click is the user's instruction (D2: running it on this PC, outside a
+/// sandbox, is what they asked). The result goes into the conversation so
+/// the model sees it.
+#[tauri::command]
+fn run_tests(handle: AppHandle, app: State<App>, chat: Option<String>, root: String, folder: String, language: String) -> R<String> {
+    let base = app.base;
+    let root_p = PathBuf::from(&root);
+    let profile = project_profile_of(base, &root_p);
+    let c = profile.components.iter().find(|c| c.folder == folder && c.language == language).ok_or("That project part is no longer detected.")?;
+    if c.test.is_empty() {
+        return Err("No test command for this part. Set one with Change.".into());
+    }
+    if let Some(ch) = &chat {
+        if LIVE.lock().map_err(s)?.contains_key(ch) {
+            return Err("Lu is answering in this conversation. Wait or stop it, then run the tests.".into());
+        }
+    }
+    let command = c.test.clone();
+    let cwd = if folder.is_empty() { root_p.clone() } else { root_p.join(&folder) };
+    let id = new_id('t');
+    let cancel = CancelToken::default();
+    TEST_RUNS.lock().map_err(s)?.insert(id.clone(), cancel.clone());
+    let text = format!("Run the tests: {command} (in {})", cwd.display());
+    let turn = match &chat {
+        Some(ch) => {
+            base.library.note_message(ch, "user", &text).map_err(s)?;
+            let book = base.library.book(ch).map_err(s)?;
+            let t = new_id('g');
+            book.append_host_chat_event(ch, &LiveEvent { event_id: new_id('e'), kind: LiveKind::User, text: text.clone(), user_turn_id: Some(t.clone()), legacy_turn_id: None, generation_id: None }).map_err(|e| format!("{e:?}"))?;
+            t
+        }
+        None => base.instruction(&text)?,
+    };
+    let _ = handle.emit("test-run", json!({"id": id, "root": root, "folder": folder, "state": "running", "command": command}));
+    let _ = handle.emit("library-changed", ());
+    let rid = id.clone();
+    std::thread::spawn(move || {
+        let result = (|| -> Result<(results::RunResult, String), String> {
+            let book_holder;
+            let (book, session): (&AnsfStore, &str) = match &chat {
+                Some(ch) => {
+                    book_holder = base.library.book(ch).map_err(s)?;
+                    (&book_holder, ch.as_str())
+                }
+                None => (&base.control, CONTROL),
+            };
+            let rec = Recorder::new(book, &base.journal, session);
+            let runner = CommandRunner::new(&rec, &base.snapshots, &base.gate, SnapshotLimits::default(), &base.data.join("runner")).map_err(|e| format!("{e:?}"))?;
+            let req = lu_core::runner::RunRequest { call_id: new_id('c'), turn_id: turn, command: command.clone(), cwd: cwd.clone(), timeout: TEST_RUN_CAP, snapshot: true };
+            let started = std::time::SystemTime::now();
+            let r = runner.run(&req, &cancel).map_err(|e| format!("{e:?}"))?;
+            let full = r.output_file.as_deref().and_then(|f| std::fs::read(f).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_else(|| r.output_for_model.clone());
+            let done = results::Finished { command: &command, output: &full, exit_code: r.exit_code, timed_out: r.timed_out, cancelled: r.cancelled, duration_ms: r.duration_ms };
+            let root_p = PathBuf::from(&root);
+            let res = results::analyze(&root_p, &done, &results::junit_reports(&root_p, started - Duration::from_secs(2)));
+            let profile = project_profile_of(base, &root_p);
+            let fp = results::fingerprint(&root_p, &profile.ignore);
+            let out_s = r.output_file.as_deref().map(|p| p.to_string_lossy().into_owned());
+            let standing = if automation_on(base, &root_p) { base.results.record(&root_p, &res, true, &fp, out_s.as_deref()).ok() } else { None };
+            let mut d = results::digest(&res, 4000, out_s.as_deref());
+            if let Some(st) = standing {
+                if st.known_good {
+                    d.push_str("This full pass is now the project's known-good state.\n");
+                }
+                if !st.flaky.is_empty() {
+                    d.push_str(&format!("Flaky: {}.\n", st.flaky.join(", ")));
+                }
+            }
+            Ok((res, d))
+        })();
+        TEST_RUNS.lock().map(|mut m| m.remove(&rid)).ok();
+        let (state, summary) = match &result {
+            Ok((r, d)) => (r.status.as_str().to_lowercase(), d.clone()),
+            Err(e) => ("error".into(), format!("The tests could not be run: {e}")),
+        };
+        // The model sees the result with the next message.
+        if let Some(ch) = &chat {
+            let msg = format!("[Test run you started] {command}\n{summary}");
+            let _ = base.library.note_message(ch, "user", &msg);
+            if let Ok(book) = base.library.book(ch) {
+                let _ = book.append_host_chat_event(ch, &LiveEvent { event_id: new_id('e'), kind: LiveKind::User, text: msg, user_turn_id: Some(new_id('g')), legacy_turn_id: None, generation_id: None });
+            }
+            let _ = handle.emit("library-changed", ());
+        }
+        let _ = handle.emit("test-run", json!({"id": rid, "root": root, "folder": folder, "state": state, "summary": summary}));
+        let _ = handle.emit("problems-changed", json!({"root": root}));
+    });
+    Ok(id)
+}
+
+/// Stop a test run the user started.
+#[tauri::command]
+fn stop_tests(id: String) -> R<()> {
+    TEST_RUNS.lock().map_err(s)?.get(&id).ok_or("That run already ended.")?.cancel();
+    Ok(())
+}
+
 // ---------------------------------------------------------------- commands: DX
 
 fn finding_json(f: &Finding) -> Value {
@@ -1414,7 +1607,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             library, new_chat, rename_chat, delete_chat, new_folder, rename_folder, delete_folder, move_chat, search_chats, chat_messages, trash, restore_chat, erase_chat, send_message, chat_live, stop_chat, answer_approval,
             model_status, load_model, unload_model, models, save_model_settings, rename_model, remove_model, delete_model, import_model, scan_models,
-            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, project_profile, project_set, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
+            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, project_profile, project_set, problems, set_automation, run_tests, stop_tests, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
         ])
         .run(tauri::generate_context!())
         .expect("Lu failed to start");

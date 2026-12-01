@@ -56,7 +56,7 @@ macro_rules! lu {
         let work = $dir.join("work");
         let files = FileAccess::new(&rec, &snapshots, &gate, WorkingScope::new(std::slice::from_ref(&work)).unwrap(), SnapshotLimits::default());
         let runner = CommandRunner::new(&rec, &snapshots, &gate, SnapshotLimits::default(), &$dir.join("lu-data/runner")).unwrap();
-        let $chat = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: None, profile: None, config: ChatConfig::new(&work), cancel: Default::default(), approve: None, pause: None, web: None, links: Default::default() };
+        let $chat = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: None, profile: None, config: ChatConfig::new(&work), cancel: Default::default(), approve: None, pause: None, results: None, web: None, links: Default::default() };
     };
 }
 
@@ -427,6 +427,26 @@ fn with_the_token_switch_off_a_repeating_reply_is_not_cut() {
     let out = chat.turn(&mut e, "LOOP please", &mut |_| {}).unwrap();
     // It runs to the length limit instead of being cut for repeating.
     assert!(!out.stopped.as_deref().unwrap_or("").contains("repeating"), "{:?}", out.stopped);
+    let _ = book;
+    let _ = e.unload();
+}
+
+#[test]
+fn a_finished_command_goes_through_the_result_pipeline() {
+    let dir = base("pipeline");
+    let mut e = engine(&dir);
+    lu!(dir, chat, book);
+    let seen = std::cell::RefCell::new(Vec::new());
+    let hook = |done: &lu_core::results::Finished, _cwd: &Path, _out: Option<&Path>| -> Option<String> {
+        seen.borrow_mut().push((done.command.to_owned(), done.exit_code, done.output.contains("boom")));
+        Some("DIGEST-FIRST".to_owned())
+    };
+    let chat = ChatLoop { results: Some(&hook), ..chat };
+    let out = chat.turn(&mut e, r#"TOOL:run_command:{"command":"echo src/a.c:1:1: error: boom; exit 1"}"#, &mut |_| {}).unwrap();
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 1);
+    assert_eq!((seen[0].1, seen[0].2), (Some(1), true), "{seen:?}");
+    assert!(out.answer.contains("exit code 1") && out.answer.contains("DIGEST-FIRST"), "{}", out.answer);
     let _ = book;
     let _ = e.unload();
 }

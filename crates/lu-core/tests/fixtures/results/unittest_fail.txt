@@ -1,0 +1,14 @@
+F.
+======================================================================
+FAIL: test_a (__main__.T.test_a)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\work\golden\py\ut.py", line 4, in test_a
+    self.assertEqual(1, 2)
+    ~~~~~~~~~~~~~~~~^^^^^^
+AssertionError: 1 != 2
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.001s
+
+FAILED (failures=1)

@@ -215,6 +215,11 @@ impl ToolLoopGuard {
     /// this before; `NoProgress` and `Stalled` mean the turn looks stuck.
     pub fn result(&mut self, kind: &str, text: &str, output: &str) -> ToolLoopVerdict {
         let key = format!("{kind}\u{1f}{text}");
+        // "The same result" by the shared sameness list (owner answer
+        // IDE-05 Q4): timings, addresses, process IDs and temporary paths
+        // do not make a result new.
+        let same = crate::results::sameness(output);
+        let output = same.as_str();
         let hash = quick_hash(&[output]);
         let now = self.total;
         let repeats = match self.actions.get(&key) {

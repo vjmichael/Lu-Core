@@ -396,3 +396,14 @@ table.grid tr:hover td { background: var(--panel-2); }
 .code-project-list { overflow-y: auto; padding: 0 10px 8px; }
 .code-cmd { margin: 4px 0 6px; }
 .code-cmd-v { font-family: var(--mono); font-size: 12px; padding: 4px 8px; border-radius: 6px; background: var(--panel-3); word-break: break-all; }
+.code-problems { flex: none; border-top: 1px solid var(--seam); display: flex; flex-direction: column; max-height: 35%; }
+.code-problems-head { display: flex; gap: 10px; align-items: center; padding: 8px 14px; cursor: pointer; font-size: 13px; }
+.code-problems-list { overflow-y: auto; padding-bottom: 6px; }
+.code-problem { display: flex; gap: 8px; align-items: baseline; padding: 3px 14px; font-size: 12.5px; cursor: pointer; }
+.code-problem:hover { background: var(--panel-3); }
+.code-problem .sev { flex: none; width: 12px; }
+.code-problem.sev-error .sev { color: var(--danger); }
+.code-problem.sev-warning .sev { color: var(--amber); }
+.code-problem .msg { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.code-problem .where { flex: none; font-family: var(--mono); font-size: 11.5px; }
+.code-problem.stale, .code-problem.external { opacity: .6; }

@@ -52,6 +52,7 @@ async function listDir(dir, into, depth) {
 async function showRoot(dir) {
   state.dir = dir;
   drawProject();
+  drawProblems();
   const tree = $("#tree");
   tree.textContent = "";
   const r = await listDir(dir, tree, 0);
@@ -200,7 +201,57 @@ function drawOutline() {
   }
 }
 
+// ---------------------------------------------------------------- problems
+
+// What the last builds and test runs found, errors first. Click one to see
+// the code. Stale: the file changed since; a new run will check it again.
+let problemsOpen = true;
+async function drawProblems() {
+  const box = $("#problems");
+  box.textContent = "";
+  let r;
+  try { r = await call("problems", { dir: state.dir || null }); } catch { return; }
+  const list = r.problems;
+  const errors = list.filter((p) => p.severity === "error").length;
+  const warnings = list.filter((p) => p.severity === "warning").length;
+  const head = el("div", { class: "code-problems-head", onclick: () => { problemsOpen = !problemsOpen; drawProblems(); } },
+    el("b", { text: "Problems" }),
+    el("span", { class: "faint", text: r.automation ? (list.length ? `${errors} error${errors === 1 ? "" : "s"}, ${warnings} warning${warnings === 1 ? "" : "s"}` : "none found by the last runs") : "IDE automation is off for this project" }),
+    el("span", { class: "faint", style: "margin-left:auto", text: problemsOpen ? "▾" : "▸" }));
+  box.append(head);
+  if (!problemsOpen || !list.length) return;
+  const rows = el("div", { class: "scroll code-problems-list" });
+  for (const p of list.slice(0, 300)) {
+    const where = p.file ? `${p.file}${p.line ? ":" + p.line : ""}` : "";
+    rows.append(el("div", { class: `code-problem sev-${p.severity}${p.stale ? " stale" : ""}${p.external ? " external" : ""}`, title: p.stale ? "The file changed after this was found" : p.external ? "Outside the project" : "Show this in the code", onclick: () => p.path && showProblem(p) },
+      el("span", { class: "sev", text: p.severity === "error" ? "●" : p.severity === "warning" ? "▲" : "·" }),
+      el("span", { class: "msg", text: p.message + (p.count > 1 ? ` (×${p.count})` : "") + (p.caused ? ` — and ${p.caused} more caused by this` : "") }),
+      el("span", { class: "faint where", text: where + (p.stale ? " · changed since" : "") + (p.external ? " · outside" : "") })));
+  }
+  if (list.length > 300) rows.append(el("div", { class: "faint", style: "padding:4px 10px", text: `${list.length - 300} more not shown` }));
+  box.append(rows);
+}
+async function showProblem(p) {
+  if (state.file?.path !== p.path) await openFile(p.path);
+  if (p.line) {
+    setSel([p.line, p.line]);
+    document.querySelector(`.code-line[data-n="${p.line}"]`)?.scrollIntoView({ block: "center" });
+  }
+}
+on("problems-changed", () => drawProblems());
+
 // ---------------------------------------------------------------- project
+
+const runs = new Map(); // root|folder -> running test run id
+on("test-run", (ev) => {
+  const key = `${ev.root}|${ev.folder}`;
+  if (ev.state === "running") runs.set(key, ev.id);
+  else {
+    runs.delete(key);
+    toast(`Tests ${ev.state === "pass" ? "passed" : ev.state === "fail" ? "failed" : ev.state}. ${ev.state === "error" ? ev.summary : "The result is in the conversation."}`, 6000);
+  }
+  drawProject();
+});
 
 // What Lu detected in the folder on the left: the model gets the same, in
 // short, with every message. Your own commands win.
@@ -210,7 +261,11 @@ async function drawProject() {
   let p;
   try { p = await call("project_profile", { dir: state.dir || null }); } catch (e) { box.append(el("div", { class: "faint", text: String(e) })); return; }
   const head = el("div", { class: "code-time-head" }, el("b", { text: "Project" }), el("span", { class: "faint", title: p.root, text: p.root }));
-  head.append(el("button", { class: "btn ghost code-cp-one", style: "align-self:flex-start;margin-top:4px", title: "Look at the folder again", onclick: drawProject }, "Detect again"));
+  const auto = await call("problems", { dir: p.root }).then((r) => r.automation).catch(() => true);
+  head.append(el("div", { style: "display:flex;gap:6px;margin-top:4px;flex-wrap:wrap" },
+    el("button", { class: "btn ghost code-cp-one", title: "Look at the folder again", onclick: drawProject }, "Detect again"),
+    el("label", { class: "faint", style: "display:flex;gap:4px;align-items:center;font-size:12px", title: "Read build and test output, keep the problems list and failure counts. Checkpoints stay on either way." },
+      el("input", { type: "checkbox", checked: auto, onchange: async (e) => { try { await call("set_automation", { root: p.root, on: e.target.checked }); drawProblems(); } catch (err) { toast(String(err)); } } }), "IDE automation")));
   box.append(head);
   const list = el("div", { class: "code-project-list" });
   box.append(list);
@@ -234,6 +289,14 @@ async function drawProject() {
             try { await call("project_set", { root: p.root, folder: c.folder, language: c.language, field, value: nv }); drawProject(); } catch (e) { toast(String(e)); }
           } }, "Change")), cmd));
       }
+    }
+    if (c.test && !c.flags.includes("unsupported language")) {
+      const run = runs.get(`${p.root}|${c.folder}`);
+      card.append(el("div", { style: "display:flex;gap:6px;align-items:center;margin-top:6px" },
+        run ? el("button", { class: "btn", onclick: () => call("stop_tests", { id: run }).catch((e) => toast(String(e))) }, "Stop") : el("button", { class: "btn primary", title: `Run ${c.test} on this PC`, onclick: async () => {
+          try { const id = await call("run_tests", { chat: state.chat, root: p.root, folder: c.folder, language: c.language }); runs.set(`${p.root}|${c.folder}`, id); drawProject(); } catch (e) { toast(String(e), 6000); }
+        } }, "Run tests"),
+        run ? el("span", { class: "faint", text: "Running…" }) : null));
     }
     const warn = { "toolchain missing": `${c.needs} is not installed on this PC`, ambiguous: `also found: ${c.alternatives.join(", ")}`, "env not prepared": "environment not prepared yet", "unsupported language": "Lu has no recipe for this language yet" };
     const notes = c.flags.filter((f) => warn[f]).map((f) => warn[f]);

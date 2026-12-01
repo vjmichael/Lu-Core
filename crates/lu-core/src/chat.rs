@@ -235,6 +235,9 @@ pub type Approver<'a> = dyn Fn(&Approval) -> bool + 'a;
 /// The turn looks stuck: shows the user why and waits for Continue (true)
 /// or Stop (false).
 pub type Pauser<'a> = dyn Fn(&str) -> bool + 'a;
+/// A command finished: the test and error pipeline (IDE-05) may return a
+/// digest (failures first) to put before the command's output.
+pub type ResultHook<'a> = dyn Fn(&crate::results::Finished, &Path, Option<&Path>) -> Option<String> + 'a;
 
 /// One conversation's loop. Holds references to Lu's parts; cheap to make.
 pub struct ChatLoop<'a> {
@@ -255,6 +258,9 @@ pub struct ChatLoop<'a> {
     /// Pauses a turn that looks stuck until the user answers. Without one
     /// (tests, tools with nobody to ask) a stuck turn in Pause mode ends.
     pub pause: Option<&'a Pauser<'a>>,
+    /// The test and error pipeline: sees every finished command with its
+    /// working folder and full output file. `None`: plain output only.
+    pub results: Option<&'a ResultHook<'a>>,
     /// Web access (`None`: the public web through DuckDuckGo).
     pub web: Option<&'a Web>,
     /// Addresses the model was shown this turn (results, page links); they
@@ -636,6 +642,16 @@ impl<'a> ChatLoop<'a> {
                     out.push_str(&format!("\nfiles changed: {}", r.changes.len()));
                 }
                 out.push('\n');
+                // Failures first, from the full output (the model's copy
+                // may be shortened); the output itself follows unchanged.
+                if let Some(hook) = self.results {
+                    let full = r.output_file.as_deref().and_then(|f| std::fs::read(f).ok()).map(|b| String::from_utf8_lossy(&b).into_owned());
+                    let done = crate::results::Finished { command: &req.command, output: full.as_deref().unwrap_or(&r.output_for_model), exit_code: r.exit_code, timed_out: r.timed_out, cancelled: r.cancelled, duration_ms: r.duration_ms };
+                    if let Some(d) = hook(&done, &req.cwd, r.output_file.as_deref()) {
+                        out.push_str(&d);
+                        out.push('\n');
+                    }
+                }
                 out.push_str(&r.output_for_model);
                 Ok(out)
             }

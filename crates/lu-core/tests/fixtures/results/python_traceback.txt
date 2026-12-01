@@ -1,0 +1,8 @@
+Traceback (most recent call last):
+  File "C:\work\golden\py\crash.py", line 3, in <module>
+    f({})
+    ~^^^^
+  File "C:\work\golden\py\crash.py", line 2, in f
+    return d['x']
+           ~^^^^^
+KeyError: 'x'

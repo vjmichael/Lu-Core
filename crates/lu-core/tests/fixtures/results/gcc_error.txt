@@ -1,0 +1,8 @@
+main.c: In function 'main':
+main.c:2:13: error: initialization of 'int' from 'char *' makes integer from pointer without a cast [-Wint-conversion]
+    2 |     int x = "s";
+      |             ^~~
+main.c:3:12: error: 'y' undeclared (first use in this function)
+    3 |     return y;
+      |            ^
+main.c:3:12: note: each undeclared identifier is reported only once for each function it appears in

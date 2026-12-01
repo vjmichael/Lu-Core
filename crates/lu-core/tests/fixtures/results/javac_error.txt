@@ -1,0 +1,6 @@
+App.java:2: error: cannot find symbol
+  int f() { return undefinedName; }
+                   ^
+  symbol:   variable undefinedName
+  location: class App
+1 error
