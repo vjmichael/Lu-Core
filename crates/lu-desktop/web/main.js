@@ -364,6 +364,16 @@ function drawItem(s, it) {
     drawApproval(row, it);
   } else if (it.kind === "held") {
     const n = el("div", { class: "notice" }, el("div", { text: it.text }));
+    if (it.investigate) {
+      const inv = it.investigate;
+      n.append(el("div", { class: "faint", style: "font-size:12px;margin-top:6px", text: "Investigate runs the program again under a debugger to show where it crashed. It repeats whatever the program does, and a crash that depends on timing may not happen again." }));
+      n.append(el("button", { class: "btn", style: "margin-top:8px", onclick: async () => {
+        const cmd = await promptBox("Investigate: the command to run", inv.command, "", "Run");
+        if (!cmd) return;
+        try { await call("investigate", { chat: state.current, root: inv.root, cwd: inv.cwd, command: cmd }); toast("Running under the debugger. The result goes into this conversation.", 6000); }
+        catch (e) { toast(String(e), 6000); }
+      } }, "Investigate…"));
+    }
     if (it.undo) {
       const undo = el("button", { class: "btn", style: "margin-top:8px", onclick: async () => {
         undo.disabled = true;
@@ -454,6 +464,11 @@ on("chat-event", (ev) => {
     s.items.push(it);
     if (vis) { drawItem(s, it); scrollDown(true); }
     else toast("Lu paused an answer in another conversation: it looks stuck.", 6000);
+  } else if (ev.type === "crash") {
+    // IDE-07: said plainly; Investigate re-runs under a debugger, only on a click.
+    const it = { kind: "held", text: ev.text, investigate: ev.investigate ? { command: ev.investigate, root: ev.root, cwd: ev.cwd } : null };
+    s.items.push(it);
+    if (vis) drawItem(s, it);
   } else if (ev.type === "restored") {
     // Automatic restore: said plainly, with an Undo that stays (owner answer IDE-06 Q5).
     const it = { kind: "held", text: ev.text, undo: { root: ev.root, pre: ev.pre } };

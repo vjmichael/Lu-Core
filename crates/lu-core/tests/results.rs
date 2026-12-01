@@ -18,7 +18,7 @@ fn golden(name: &str) -> String {
 }
 
 fn run(output: &str, exit: i32) -> RunResult {
-    analyze(Path::new(r"C:\work\golden"), &Finished { command: "x", output, exit_code: Some(exit), timed_out: false, cancelled: false, duration_ms: 1200 }, &[])
+    analyze(Path::new(r"C:\work\golden"), &Finished { command: "x", output, exit_code: Some(exit), timed_out: false, cancelled: false, duration_ms: 1200, job_dir: None }, &[])
 }
 
 fn base(name: &str) -> PathBuf {
@@ -174,7 +174,7 @@ fn junit_xml_wins_over_text_and_old_reports_are_ignored() {
     assert_eq!(outcomes.get("AppTest.ok"), Some(&true));
     // Text says 2 failed; the report says 1: the report wins and it is noted.
     let text = "[ERROR] Tests run: 3, Failures: 2, Errors: 0, Skipped: 0\n";
-    let r = analyze(&d, &Finished { command: "mvn test", output: text, exit_code: Some(1), timed_out: false, cancelled: false, duration_ms: 10 }, &files);
+    let r = analyze(&d, &Finished { command: "mvn test", output: text, exit_code: Some(1), timed_out: false, cancelled: false, duration_ms: 10, job_dir: None }, &files);
     assert_eq!(r.tests.unwrap().failed, 1);
     assert!(r.flags.contains(&"REPORT DISAGREES".to_owned()));
 }
@@ -201,7 +201,7 @@ fn unrecognized_output_falls_back_to_the_exit_status() {
     let r = run("doing things\n", 3);
     assert_eq!(r.status, Status::Fail);
     assert_eq!(badness(&r), None, "only 'failing' is known");
-    let r = analyze(Path::new("."), &Finished { command: "x", output: "", exit_code: None, timed_out: true, cancelled: false, duration_ms: 1 }, &[]);
+    let r = analyze(Path::new("."), &Finished { command: "x", output: "", exit_code: None, timed_out: true, cancelled: false, duration_ms: 1, job_dir: None }, &[]);
     assert_eq!(r.status, Status::Timeout);
 }
 
@@ -256,7 +256,7 @@ fn sameness_ignores_timings_addresses_pids_and_temporary_paths() {
 // ---------------------------------------------------------------- scores and the store
 
 fn finished<'a>(command: &'a str, output: &'a str, exit: i32) -> Finished<'a> {
-    Finished { command, output, exit_code: Some(exit), timed_out: false, cancelled: false, duration_ms: 5 }
+    Finished { command, output, exit_code: Some(exit), timed_out: false, cancelled: false, duration_ms: 5, job_dir: None }
 }
 
 #[test]
@@ -410,4 +410,19 @@ fn the_fingerprint_changes_only_when_files_do() {
     std::thread::sleep(Duration::from_millis(20));
     fs::write(d.join("a.rs"), "xy").unwrap();
     assert_ne!(one, fingerprint(&d, &ignore));
+}
+
+#[test]
+fn the_crash_log_counts_and_resolves() {
+    let d = base("crashlog");
+    let store = ResultStore::open(&d.join("results.sqlite")).unwrap();
+    store.log_crash(&d, "PANIC", "Rust", "index out of bounds").unwrap();
+    store.log_crash(&d, "SIGNAL", "native", "segmentation fault").unwrap();
+    let (total, resolved, first, open) = store.crash_summary().unwrap();
+    assert_eq!((total, resolved), (2, 0));
+    assert!(first.is_some());
+    assert_eq!(open.len(), 2);
+    assert_eq!(store.resolve_crashes(&d).unwrap(), 2);
+    let (total, resolved, _, open) = store.crash_summary().unwrap();
+    assert_eq!((total, resolved, open.len()), (2, 2, 0));
 }

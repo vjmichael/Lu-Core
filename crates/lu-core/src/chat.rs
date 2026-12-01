@@ -240,6 +240,9 @@ pub type Pauser<'a> = dyn Fn(&str) -> bool + 'a;
 /// Called once per turn, before the first action that can change files
 /// (a write or a command): the IDE's BEFORE-BATCH checkpoint (IDE-06).
 pub type BatchHook<'a> = dyn Fn() + 'a;
+/// The environment for a command the model runs (crash capture, IDE-07):
+/// given the working folder, the time limit in seconds and the call ID.
+pub type EnvHook<'a> = dyn Fn(&Path, u64, &str) -> Vec<(String, String)> + 'a;
 pub type ResultHook<'a> = dyn Fn(&crate::results::Finished, &Path, Option<&Path>) -> Option<String> + 'a;
 
 /// One conversation's loop. Holds references to Lu's parts; cheap to make.
@@ -271,6 +274,8 @@ pub struct ChatLoop<'a> {
     pub links: std::cell::RefCell<std::collections::HashSet<String>>,
     /// The checkpoint before this turn's first change or command.
     pub before_batch: Option<&'a BatchHook<'a>>,
+    /// Extra environment for each command (crash capture).
+    pub run_env: Option<&'a EnvHook<'a>>,
     /// Whether this turn's batch was opened already.
     pub batched: std::cell::Cell<bool>,
 }
@@ -647,7 +652,9 @@ impl<'a> ChatLoop<'a> {
                 let command = need("command")?;
                 let cwd = s("cwd").map(|p| self.resolve(&p)).unwrap_or_else(|| self.config.workspace.clone());
                 let timeout = a.get("timeout_seconds").and_then(Value::as_u64).map(Duration::from_secs).unwrap_or(self.config.command_timeout);
-                let req = RunRequest { call_id: c.call_id.clone(), turn_id: c.turn_id.clone(), command, cwd, timeout, snapshot: true };
+                let env = self.run_env.map(|h| h(&cwd, timeout.as_secs(), &c.call_id)).unwrap_or_default();
+                let job_dir = env.iter().find(|(k, _)| k == "LU_IDE_JOB_DIR").map(|(_, v)| PathBuf::from(v));
+                let req = RunRequest { call_id: c.call_id.clone(), turn_id: c.turn_id.clone(), command, cwd, timeout, snapshot: true, env };
                 let r = self.runner.run(&req, &self.cancel).map_err(run_failure)?;
                 let mut out = match (r.exit_code, r.timed_out, r.cancelled) {
                     (_, true, _) => "timed out; the command and everything it started were stopped".to_owned(),
@@ -663,7 +670,7 @@ impl<'a> ChatLoop<'a> {
                 // may be shortened); the output itself follows unchanged.
                 if let Some(hook) = self.results {
                     let full = r.output_file.as_deref().and_then(|f| std::fs::read(f).ok()).map(|b| String::from_utf8_lossy(&b).into_owned());
-                    let done = crate::results::Finished { command: &req.command, output: full.as_deref().unwrap_or(&r.output_for_model), exit_code: r.exit_code, timed_out: r.timed_out, cancelled: r.cancelled, duration_ms: r.duration_ms };
+                    let done = crate::results::Finished { command: &req.command, output: full.as_deref().unwrap_or(&r.output_for_model), exit_code: r.exit_code, timed_out: r.timed_out, cancelled: r.cancelled, duration_ms: r.duration_ms, job_dir: job_dir.as_deref() };
                     if let Some(d) = hook(&done, &req.cwd, r.output_file.as_deref()) {
                         out.push_str(&d);
                         out.push('\n');

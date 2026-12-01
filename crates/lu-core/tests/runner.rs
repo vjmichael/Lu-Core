@@ -69,6 +69,7 @@ fn request(e: &Env, command: &str, timeout_s: u64, snapshot: bool) -> RunRequest
         cwd: e.work.clone(),
         timeout: Duration::from_secs(timeout_s),
         snapshot,
+        env: Vec::new(),
     }
 }
 macro_rules! runner {

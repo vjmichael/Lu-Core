@@ -1012,7 +1012,7 @@ pub fn tool_self_test(scratch_root: &Path) -> Vec<Finding> {
         let c = call();
         let cmd = if cfg!(windows) { "Write-Output lu-selftest-ok" } else { "echo lu-selftest-ok" };
         let res = runner
-            .run(&RunRequest { call_id: c.call_id, turn_id: c.turn_id, command: cmd.into(), cwd: work.clone(), timeout: std::time::Duration::from_secs(60), snapshot: false }, &CancelToken::default())
+            .run(&RunRequest { call_id: c.call_id, turn_id: c.turn_id, command: cmd.into(), cwd: work.clone(), timeout: std::time::Duration::from_secs(60), snapshot: false, env: Vec::new() }, &CancelToken::default())
             .map_err(|e| format!("{e:?}"))?;
         match (res.exit_code, res.output_for_model.contains("lu-selftest-ok")) {
             (Some(0), true) => Ok(()),

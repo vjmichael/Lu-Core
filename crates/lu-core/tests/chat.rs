@@ -56,7 +56,7 @@ macro_rules! lu {
         let work = $dir.join("work");
         let files = FileAccess::new(&rec, &snapshots, &gate, WorkingScope::new(std::slice::from_ref(&work)).unwrap(), SnapshotLimits::default());
         let runner = CommandRunner::new(&rec, &snapshots, &gate, SnapshotLimits::default(), &$dir.join("lu-data/runner")).unwrap();
-        let $chat = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: None, profile: None, config: ChatConfig::new(&work), cancel: Default::default(), approve: None, pause: None, results: None, web: None, links: Default::default(), before_batch: None, batched: Default::default() };
+        let $chat = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: None, profile: None, config: ChatConfig::new(&work), cancel: Default::default(), approve: None, pause: None, results: None, web: None, links: Default::default(), before_batch: None, run_env: None, batched: Default::default() };
     };
 }
 
@@ -466,6 +466,33 @@ fn the_checkpoint_comes_once_before_the_first_change_not_for_reads() {
     assert_eq!(n.get(), 1, "once per turn");
     chat.turn(&mut e, r#"TOOL:run_command:{"command":"echo again"}"#, &mut |_| {}).unwrap();
     assert_eq!(n.get(), 2, "a command opens the next turn's batch");
+    let _ = book;
+    let _ = e.unload();
+}
+
+#[test]
+fn commands_get_the_capture_environment_and_the_pipeline_its_job_folder() {
+    let dir = base("capture");
+    let mut e = engine(&dir);
+    lu!(dir, chat, book);
+    let job = dir.join("job-1");
+    let job_s = job.to_string_lossy().into_owned();
+    let asked = std::cell::RefCell::new(Vec::new());
+    let env = |cwd: &Path, timeout_s: u64, call_id: &str| {
+        asked.borrow_mut().push((cwd.to_path_buf(), timeout_s, call_id.to_owned()));
+        vec![("LU_IDE_JOB_DIR".to_owned(), job_s.clone()), ("LU_TEST_MARK".to_owned(), "seen".to_owned())]
+    };
+    let got = std::cell::RefCell::new(None);
+    let hook = |done: &lu_core::results::Finished, _cwd: &Path, _out: Option<&Path>| -> Option<String> {
+        *got.borrow_mut() = Some((done.job_dir.map(Path::to_path_buf), done.output.contains("seen")));
+        None
+    };
+    let chat = ChatLoop { run_env: Some(&env), results: Some(&hook), ..chat };
+    let cmd = if cfg!(windows) { "echo $env:LU_TEST_MARK" } else { "echo $LU_TEST_MARK" };
+    chat.turn(&mut e, &format!(r#"TOOL:run_command:{{"command":"{cmd}"}}"#), &mut |_| {}).unwrap();
+    assert_eq!(asked.borrow().len(), 1);
+    assert_eq!(asked.borrow()[0].1, 300, "the command's time limit");
+    assert_eq!(*got.borrow(), Some((Some(job), true)), "the variable reached the command and the job folder the pipeline");
     let _ = book;
     let _ = e.unload();
 }

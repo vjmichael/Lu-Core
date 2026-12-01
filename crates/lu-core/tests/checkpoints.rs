@@ -273,7 +273,7 @@ fn the_whole_cycle_known_good_break_auto_restore_undo() {
     let results = ResultStore::open(&d.join("results.sqlite")).unwrap();
     let pass = "running 1 tests\ntest t ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
     let fail = "running 1 tests\ntest t ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
-    let record = |out: &str, exit: i32| results.record(&p, &analyze(&p, &Finished { command: "cargo test", output: out, exit_code: Some(exit), timed_out: false, cancelled: false, duration_ms: 1 }, &[]), true, "fp", None).unwrap();
+    let record = |out: &str, exit: i32| results.record(&p, &analyze(&p, &Finished { command: "cargo test", output: out, exit_code: Some(exit), timed_out: false, cancelled: false, duration_ms: 1, job_dir: None }, &[]), true, "fp", None).unwrap();
     // A full pass: known-good.
     assert!(record(pass, 0).known_good);
     store.create(&p, Kind::KnownGood, "All tests passed (known good)", "", None, None, &ignore()).unwrap();

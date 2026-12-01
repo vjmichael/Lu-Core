@@ -56,6 +56,9 @@ pub struct RunRequest {
     /// Snapshot the working folder before and compare after. On by default;
     /// off for commands known not to write (saves hashing a large folder).
     pub snapshot: bool,
+    /// Extra environment for the command (added; nothing is removed). The
+    /// crash capture settings (IDE-07) arrive this way.
+    pub env: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,12 +185,14 @@ fn lossy(bytes: &[u8]) -> String {
 fn spawn_and_wait(
     command: &str,
     cwd: &Path,
+    env: &[(String, String)],
     timeout: Duration,
     cancel: &CancelToken,
     output_path: PathBuf,
     on_spawn: impl FnOnce(u32),
 ) -> Result<Outcome, RunError> {
     let mut cmd = shell(command);
+    cmd.envs(env.iter().map(|(k, v)| (k, v)));
     cmd.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(dir) = output_path.parent() {
         fs::create_dir_all(dir)?;
@@ -451,6 +456,7 @@ impl<'a> CommandRunner<'a> {
         let outcome = spawn_and_wait(
             &request.command,
             &request.cwd,
+            &request.env,
             request.timeout,
             cancel,
             self.output_path(&request.call_id),
@@ -466,15 +472,16 @@ impl<'a> CommandRunner<'a> {
         let cancel = CancelToken::default();
         let (pid_tx, pid_rx) = std::sync::mpsc::channel();
         let handle = {
-            let (command, cwd, timeout, token, out) = (
+            let (command, cwd, env, timeout, token, out) = (
                 request.command.clone(),
                 request.cwd.clone(),
+                request.env.clone(),
                 request.timeout,
                 cancel.clone(),
                 self.output_path(&request.call_id),
             );
             thread::spawn(move || {
-                spawn_and_wait(&command, &cwd, timeout, &token, out, |pid| {
+                spawn_and_wait(&command, &cwd, &env, timeout, &token, out, |pid| {
                     let _ = pid_tx.send(pid);
                 })
             })

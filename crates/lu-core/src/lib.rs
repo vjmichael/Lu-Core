@@ -40,3 +40,4 @@ pub mod code;
 pub mod project;
 pub mod results;
 pub mod checkpoints;
+pub mod crash;

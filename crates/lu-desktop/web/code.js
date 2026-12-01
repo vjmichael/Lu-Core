@@ -302,6 +302,13 @@ async function drawProject() {
   box.append(head);
   const list = el("div", { class: "code-project-list" });
   box.append(list);
+  // D3 evidence: the crash log (owner answer IDE-07 Q8: review after about
+  // 30 crashes or a month).
+  call("crash_summary").then((cs) => {
+    if (!cs.total) return;
+    const open = cs.open.map((o) => `${o.count} ${o.kind.toLowerCase()} (${o.language})`).join(", ");
+    head.append(el("div", { class: "faint", style: "font-size:12px;margin-top:4px", title: "Kept on this PC only. It helps decide whether Lu needs a step-through debugger.", text: `Crash log: ${cs.total} crash${cs.total === 1 ? "" : "es"}, ${cs.resolved} resolved${open ? ` · open: ${open}` : ""}` }));
+  }).catch(() => {});
   for (const n of p.notes) list.append(el("div", { class: "muted code-empty", text: n.charAt(0).toUpperCase() + n.slice(1) + "." }));
   for (const c of p.components) {
     const card = el("div", { class: "code-cp" });

@@ -313,6 +313,8 @@ pub struct Finished<'a> {
     pub timed_out: bool,
     pub cancelled: bool,
     pub duration_ms: u64,
+    /// The command's job folder, where crash capture writes (IDE-07).
+    pub job_dir: Option<&'a Path>,
 }
 
 // ---------------------------------------------------------------- parsing
@@ -1105,6 +1107,10 @@ pub struct Standing {
     pub flaky: Vec<String>,
 }
 
+/// Total crashes, resolved ones, the first crash's time, and the open ones
+/// as (kind, language, count).
+pub type CrashSummary = (u32, u32, Option<String>, Vec<(String, String, u32)>);
+
 /// Owner answer IDE-05 Q3: after 2 × N consecutive failing runs a changed
 /// failing set no longer counts as improving.
 pub const RESTORE_N: u32 = 3;
@@ -1156,6 +1162,15 @@ impl ResultStore {
                stale INTEGER NOT NULL DEFAULT 0
              );
              CREATE INDEX IF NOT EXISTS problems_root ON problems(root);
+             CREATE TABLE IF NOT EXISTS crash_log(
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               root TEXT NOT NULL,
+               kind TEXT NOT NULL,
+               language TEXT NOT NULL,
+               summary TEXT NOT NULL,
+               at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+               resolved_at TEXT
+             );
              CREATE TABLE IF NOT EXISTS project_state(
                root TEXT PRIMARY KEY,
                known_good_run INTEGER,
@@ -1351,6 +1366,31 @@ impl ResultStore {
             n += conn.execute("UPDATE problems SET stale=1 WHERE root=?1 AND file=?2", params![root.to_string_lossy(), rel]).map_err(|e| e.to_string())?;
         }
         Ok(n)
+    }
+
+    /// D3 evidence (IDE-07 section 12): every crash, kept locally.
+    pub fn log_crash(&self, root: &Path, kind: &str, language: &str, summary: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "locked".to_string())?;
+        conn.execute("INSERT INTO crash_log(root,kind,language,summary) VALUES(?1,?2,?3,?4)", params![root.to_string_lossy(), kind, language, summary]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// A clean run or a full pass: the project's open crashes are resolved.
+    pub fn resolve_crashes(&self, root: &Path) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "locked".to_string())?;
+        conn.execute("UPDATE crash_log SET resolved_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE root=?1 AND resolved_at IS NULL", params![root.to_string_lossy()]).map_err(|e| e.to_string())
+    }
+
+    /// The crash log in short: total, resolved, the first crash's time, and
+    /// the unresolved ones by kind and language.
+    pub fn crash_summary(&self) -> Result<CrashSummary, String> {
+        let conn = self.conn.lock().map_err(|_| "locked".to_string())?;
+        let (total, resolved, first): (u32, u32, Option<String>) = conn
+            .query_row("SELECT COUNT(*), COUNT(resolved_at), MIN(at) FROM crash_log", [], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))
+            .map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare("SELECT kind, language, COUNT(*) FROM crash_log WHERE resolved_at IS NULL GROUP BY kind, language ORDER BY 3 DESC").map_err(|e| e.to_string())?;
+        let open = stmt.query_map([], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?))).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        Ok((total, resolved, first, open))
     }
 
     /// Counted runs in a row that did not improve, for automatic restore.
