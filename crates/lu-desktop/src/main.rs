@@ -592,8 +592,8 @@ fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, mode
     config.reasoning = reasoning_static(reasoning);
     config.images = images;
     config.context_tokens = model.settings.context;
-    // Loop protection: the two Settings switches (D8). No task here is
-    // unattended yet, so a stuck turn pauses for the user (D7).
+    // Loop protection: the two Settings switches (D8). Automatic (D12): a
+    // stuck turn gets notices, then ends by itself; no pause, no click.
     config.tool_loop = ToolLoopMode::from_setting(switch_on(base, "loop_guard_tools"), false);
     config.token_loop = switch_on(base, "loop_guard_tokens");
     // The project in the work folder, detected fresh each turn (a project
@@ -641,32 +641,6 @@ fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, mode
         let _ = app.emit("chat-event", json!({"chat": approve_chat, "type": "approval-done", "id": id, "answer": answer}));
         ok
     };
-    // Stuck: show why and wait, with no time limit, for Continue or Stop.
-    let pause_chat = chat.to_owned();
-    let pause_cancel = cancel.clone();
-    let pause = move |why: &str| -> bool {
-        let id = new_id('h');
-        let (tx, rx) = mpsc::channel();
-        if let Ok(mut a) = APPROVALS.lock() {
-            a.insert(id.clone(), tx);
-        }
-        let _ = app.emit("chat-event", json!({"chat": pause_chat, "type": "stuck", "id": id, "reason": why}));
-        let answer = loop {
-            if pause_cancel.is_cancelled() {
-                break "stopped".to_owned();
-            }
-            match rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(a) => break a,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(_) => break "stopped".to_owned(),
-            }
-        };
-        if let Ok(mut a) = APPROVALS.lock() {
-            a.remove(&id);
-        }
-        let _ = app.emit("chat-event", json!({"chat": pause_chat, "type": "approval-done", "id": id, "answer": answer}));
-        answer == "continue"
-    };
     // A new user message lifts the no-ping-pong guard of automatic restore.
     let managed = is_managed(base, &workspace);
     if managed {
@@ -704,7 +678,7 @@ fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, mode
     let results = move |done: &results::Finished, cwd: &Path, out: Option<&Path>| -> Option<String> { pipeline(&results_app, base, Some(&results_chat), done, cwd, out) };
     // IDE-07: the crash capture environment for each command.
     let run_env = move |cwd: &Path, timeout_s: u64, call_id: &str| capture_env_for(base, cwd, timeout_s, call_id);
-    let lp = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: Some(&base.environment), profile: None, config, cancel, approve: Some(&approve), pause: Some(&pause), results: Some(&results), web: None, links: Default::default(), before_batch: Some(&before_batch), run_env: Some(&run_env), batched: Default::default() };
+    let lp = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: Some(&base.environment), profile: None, config, cancel, approve: Some(&approve), results: Some(&results), web: None, links: Default::default(), before_batch: Some(&before_batch), run_env: Some(&run_env), batched: Default::default() };
     let chat_id = chat.to_owned();
     if let Ok(mut l) = LIVE.lock() {
         l.insert(chat_id.clone(), String::new());
@@ -733,7 +707,13 @@ fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, mode
                     }
                     json!({"chat": chat_id, "type": "file", "path": path, "changed": changed})
                 }
-                ChatEvent::LoopNotice { reason } => json!({"chat": chat_id, "type": "note", "text": format!("Lu told the model to try a different approach: {reason}.")}),
+                ChatEvent::LoopNotice { reason } => json!({"chat": chat_id, "type": "note", "text": format!("Lu told the model to try another way: {reason}.")}),
+                ChatEvent::Replace { reason } => {
+                    if let Ok(mut l) = LIVE.lock() {
+                        l.insert(chat_id.clone(), String::new());
+                    }
+                    json!({"chat": chat_id, "type": "replace", "text": reason})
+                }
                 ChatEvent::Done => json!({"chat": chat_id, "type": "done"}),
             };
             let _ = app.emit("chat-event", payload);
@@ -1169,6 +1149,33 @@ fn set_loop_guard(app: State<App>, which: String, on: bool) -> R<()> {
     };
     app.base.catalog.set_setting(key, if on { "on" } else { "off" })
 }
+// ---------------------------------------------------------------- pasted pictures
+
+/// A picture pasted into the message box (a screenshot), saved under Lu's
+/// data folder so it can go with the message like a dropped file.
+#[tauri::command]
+fn save_pasted(app: State<App>, data: String, kind: String) -> R<String> {
+    use base64::Engine as _;
+    let ext = match kind.as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/bmp" => "bmp",
+        _ => return Err("Only pictures can be pasted (PNG, JPEG, WebP, GIF or BMP).".into()),
+    };
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| format!("The pasted picture could not be read: {e}"))?;
+    if bytes.len() > 20 * 1024 * 1024 {
+        return Err("The pasted picture is larger than 20 MB.".into());
+    }
+    let dir = app.base.data.join("pasted");
+    std::fs::create_dir_all(&dir).map_err(s)?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let path = dir.join(format!("screenshot-{stamp}.{ext}"));
+    std::fs::write(&path, &bytes).map_err(s)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
 // ---------------------------------------------------------------- commands: code view
 
 /// Folders the code view does not list (build output, caches, Git's own).
@@ -2193,7 +2200,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             library, new_chat, rename_chat, delete_chat, new_folder, rename_folder, delete_folder, move_chat, search_chats, chat_messages, trash, restore_chat, erase_chat, send_message, chat_live, stop_chat, answer_approval,
             model_status, load_model, unload_model, models, save_model_settings, rename_model, remove_model, delete_model, import_model, scan_models,
-            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, project_profile, project_set, project_checkpoints, checkpoint_restore, checkpoint_diff, checkpoint_pin, checkpoint_save, problems, set_automation, run_tests, stop_tests, investigate, crash_summary, sandbox_status, sandbox_create, sandbox_check, sandbox_repair, sandbox_install, sandbox_new_project, sandbox_use, sandbox_open, sandbox_backup, sandbox_delete, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
+            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, project_profile, project_set, project_checkpoints, checkpoint_restore, checkpoint_diff, checkpoint_pin, checkpoint_save, problems, set_automation, run_tests, stop_tests, investigate, crash_summary, save_pasted, sandbox_status, sandbox_create, sandbox_check, sandbox_repair, sandbox_install, sandbox_new_project, sandbox_use, sandbox_open, sandbox_backup, sandbox_delete, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
         ])
         .run(tauri::generate_context!())
         .expect("Lu failed to start");

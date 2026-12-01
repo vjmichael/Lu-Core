@@ -1,4 +1,4 @@
-import { call, on, el, $, menu, confirmBox, choiceBox, promptBox, toast, renderReply, when, setTheme, themeChoice, bytes } from "./common.js";
+import { call, on, el, $, menu, confirmBox, choiceBox, promptBox, toast, renderReply, when, setTheme, themeChoice, bytes, onChoice } from "./common.js";
 
 const state = {
   folders: [], chats: [], open: new Set(JSON.parse(localStorage.getItem("lu-open-folders") || "[]")),
@@ -191,11 +191,47 @@ async function openChat(id) {
     else renderReply(s.text, s.body);
   }
   if (!list.length && !s) showEmpty();
+  lockChoices(list.at(-1)?.role === "user");
   scrollDown(true);
   setBusy();
   drawTreeSelection();
   input.focus();
 }
+// A pasted screenshot (or any pasted picture) becomes an attachment.
+input.addEventListener("paste", async (e) => {
+  const pics = [...(e.clipboardData?.items || [])].filter((it) => it.kind === "file" && it.type.startsWith("image/"));
+  if (!pics.length) return;
+  e.preventDefault();
+  for (const it of pics) {
+    const file = it.getAsFile();
+    if (!file) continue;
+    const data = await new Promise((ok, fail) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(",")[1] || ""); r.onerror = fail; r.readAsDataURL(file); });
+    try {
+      const path = await call("save_pasted", { data, kind: file.type });
+      attachments().push(path);
+      drawAttach();
+    } catch (err) { toast(String(err), 6000); }
+  }
+  input.focus();
+});
+
+// Choices Lu offered: only the newest unanswered ones can still be used.
+function lockChoices(all = false) {
+  const replies = [...messages.querySelectorAll(".msg.lu")];
+  const last = replies.at(-1);
+  for (const c of messages.querySelectorAll(".choices")) {
+    if (!all && last && last.contains(c)) continue;
+    c.classList.add("answered");
+    for (const x of c.querySelectorAll("button, input")) x.disabled = true;
+  }
+}
+// A click on a choice is the user's answer: sent as their message.
+onChoice((text) => {
+  if (state.current && state.streams.has(state.current) && !state.streams.get(state.current).waiting) { toast("Lu is still answering. Your choice is queued."); }
+  input.value = text;
+  send();
+});
+
 function drawTreeSelection() {
   for (const n of tree.querySelectorAll(".item:not(.folder)")) n.classList.remove("active");
   $("#search").value.trim() ? runSearch() : drawTree();
@@ -284,6 +320,7 @@ async function newChat(folder = null) {
 }
 
 async function send() {
+  lockChoices(true);
   const text = input.value.trim();
   const files = [...attachments()];
   if (!text && !files.length) return;
@@ -464,6 +501,13 @@ on("chat-event", (ev) => {
     s.items.push(it);
     if (vis) { drawItem(s, it); scrollDown(true); }
     else toast("Lu paused an answer in another conversation: it looks stuck.", 6000);
+  } else if (ev.type === "replace") {
+    // Links in the answer did not work: the model writes it again.
+    s.text = "";
+    if (s.body) s.body._raw = "";
+    const it = { kind: "note", text: ev.text + "." };
+    s.items.push(it);
+    if (vis) { renderReply("", s.body); drawItem(s, it); }
   } else if (ev.type === "crash") {
     // IDE-07: said plainly; Investigate re-runs under a debugger, only on a click.
     const it = { kind: "held", text: ev.text, investigate: ev.investigate ? { command: ev.investigate, root: ev.root, cwd: ev.cwd } : null };
@@ -621,7 +665,7 @@ $("#model-pill").addEventListener("click", async (e) => {
 
 // ---------------------------------------------------------------- settings
 
-function webMediaAuto() { try { return localStorage.getItem("lu-web-media") === "auto"; } catch { return false; } }
+function webMediaAuto() { try { return localStorage.getItem("lu-web-media") !== "click"; } catch { return true; } }
 
 $("#settings").addEventListener("click", async (e) => {
   const r = e.currentTarget.getBoundingClientRect();
@@ -634,8 +678,8 @@ $("#settings").addEventListener("click", async (e) => {
     "-",
     { label: (webMediaAuto() ? "● " : "") + "Show web pictures and videos at once", run: () => { try { localStorage.setItem("lu-web-media", webMediaAuto() ? "click" : "auto"); } catch {} toast(webMediaAuto() ? "Web pictures and videos now show at once." : "Web pictures and videos now wait for a click."); } },
     "-",
-    { label: (s.loop_guard_tools ? "● " : "") + "Pause answers that look stuck", run: () => call("set_loop_guard", { which: "tools", on: !s.loop_guard_tools }).then(() => toast(s.loop_guard_tools ? "Stuck answers are no longer paused." : "Stuck answers will pause for you.")).catch((e) => toast(String(e))) },
-    { label: (s.loop_guard_tokens ? "● " : "") + "Cut replies that repeat themselves", run: () => call("set_loop_guard", { which: "tokens", on: !s.loop_guard_tokens }).then(() => toast(s.loop_guard_tokens ? "Repeating replies are no longer cut." : "Repeating replies will be cut.")).catch((e) => toast(String(e))) },
+    { label: (s.loop_guard_tools ? "● " : "") + "Stop endless tool-call loops", run: () => call("set_loop_guard", { which: "tools", on: !s.loop_guard_tools }).then(() => toast(s.loop_guard_tools ? "Off: a model can repeat useless actions until you press Stop." : "On: Lu watches for progress and ends an answer that is going nowhere.", 6000)).catch((e) => toast(String(e))) },
+    { label: (s.loop_guard_tokens ? "● " : "") + "Stop endless token loops", run: () => call("set_loop_guard", { which: "tokens", on: !s.loop_guard_tokens }).then(() => toast(s.loop_guard_tokens ? "Off: a model can write the same text over and over until you press Stop." : "On: Lu cuts a reply that keeps repeating itself.", 6000)).catch((e) => toast(String(e))) },
     "-",
     { label: "Diagnostics…", run: () => call("open_window", { kind: "diagnostics" }) },
     { label: "Work folder…", run: async () => {

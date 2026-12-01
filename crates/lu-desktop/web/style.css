@@ -418,3 +418,12 @@ table.grid tr:hover td { background: var(--panel-2); }
 .code-roots select { flex: 1; min-width: 0; }
 .code-sandbox { flex: none; border-top: 1px solid var(--seam); display: flex; flex-direction: column; max-height: 55%; }
 .code-sandbox-body { padding: 0 12px 10px; overflow-y: auto; }
+.choices { margin: 10px 0; padding: 12px 14px; border: 1px solid var(--seam-strong); border-radius: var(--radius-s); background: var(--panel-2); max-width: 620px; }
+.choices-title { font-weight: 600; margin-bottom: 8px; }
+.choices-q { margin-bottom: 8px; }
+.choices-block { margin-bottom: 12px; }
+.choices-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.choices-opt { display: flex; gap: 8px; align-items: center; padding: 3px 0; cursor: pointer; }
+.choices .input { margin-top: 6px; width: 100%; }
+.choices .btn.chosen { outline: 2px solid var(--amber); }
+.choices.answered { opacity: .7; }

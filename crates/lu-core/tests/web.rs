@@ -1,4 +1,4 @@
-use lu_core::web::{check_address, decode, encode, entities, html_to_text, page_piece, parse_results, Page, Web, PAGE_CHARS};
+use lu_core::web::{answer_links, youtube_id, check_address, decode, encode, entities, html_to_text, page_piece, parse_results, Page, Web, PAGE_CHARS};
 use std::{
     io::{Read, Write},
     net::TcpListener,
@@ -25,6 +25,8 @@ fn site() -> String {
                 ("text/html; charset=utf-8", ARTICLE.to_owned(), String::new())
             } else if path == "/img" {
                 ("image/png", "PNG".to_owned(), String::new())
+            } else if path == "/soft" {
+                ("text/html", "<html><head><title>Page Not Found | Example</title></head><body>Sorry</body></html>".to_owned(), String::new())
             } else if path == "/go" {
                 ("text/html", String::new(), format!("Location: {me}/page\r\n"))
             } else {
@@ -157,4 +159,29 @@ fn real_page_pictures() {
     for l in p.text.lines().filter(|l| l.starts_with("![")).take(6) {
         println!("{l}");
     }
+}
+
+
+#[test]
+fn links_are_checked_for_real() {
+    let base = site();
+    let w = Web::with_search_url(&format!("{base}/html/"));
+    assert_eq!(w.check(&format!("{base}/page"), false), Ok(()));
+    assert_eq!(w.check(&format!("{base}/img"), true), Ok(()));
+    assert!(w.check(&format!("{base}/missing"), false).unwrap_err().contains("404"));
+    assert!(w.check(&format!("{base}/soft"), false).unwrap_err().contains("not found"), "a 200 page that says not found is dead");
+    assert!(w.check(&format!("{base}/page"), true).unwrap_err().contains("not a picture"));
+    assert_eq!(w.check(&format!("{base}/go"), false), Ok(()), "redirects are followed");
+    // Lu's own web never opens this PC or the local network.
+    assert!(Web::new().check(&format!("{base}/page"), false).is_err());
+}
+
+#[test]
+fn links_and_pictures_are_found_in_an_answer() {
+    let a = "See [the article](https://a.example/x) and\n![Cast photo](https://img.example/p.jpg)\nalso https://b.example/y.\n```gallery\n{\"items\":[{\"src\":\"https://img.example/g.png\",\"caption\":\"c\"}]}\n```\n";
+    let l = answer_links(a);
+    assert_eq!(l, vec![("https://a.example/x".to_owned(), false), ("https://img.example/p.jpg".to_owned(), true), ("https://b.example/y".to_owned(), false), ("https://img.example/g.png".to_owned(), true)]);
+    assert_eq!(youtube_id("https://www.youtube.com/watch?v=50J5z0Zz2iE&t=3"), Some("50J5z0Zz2iE".into()));
+    assert_eq!(youtube_id("https://youtu.be/50J5z0Zz2iE"), Some("50J5z0Zz2iE".into()));
+    assert_eq!(youtube_id("https://example.com/watch"), None);
 }

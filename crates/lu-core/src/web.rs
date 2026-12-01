@@ -59,17 +59,19 @@ impl std::error::Error for WebError {}
 
 pub struct Web {
     agent: ureq::Agent,
+    /// A shorter time limit, for checking addresses.
+    checker: ureq::Agent,
     search_url: String,
     allow_local: bool,
 }
 
 impl Web {
     pub fn new() -> Self {
-        Self { agent: agent(), search_url: "https://html.duckduckgo.com/html/".into(), allow_local: false }
+        Self { agent: agent(), checker: checker(), search_url: "https://html.duckduckgo.com/html/".into(), allow_local: false }
     }
     /// For tests: a stand-in search page, and local addresses allowed.
     pub fn with_search_url(search_url: &str) -> Self {
-        Self { agent: agent(), search_url: search_url.into(), allow_local: true }
+        Self { agent: agent(), checker: checker(), search_url: search_url.into(), allow_local: true }
     }
 
     /// Search the web; at most `max` results, ads left out.
@@ -84,6 +86,47 @@ impl Web {
         let (final_url, body, _) = self.get(url)?;
         let title = between(&body, "<title", "</title>").map(|t| clean(t.split_once('>').map_or(t, |x| x.1))).unwrap_or_default();
         Ok(Page { url: final_url, title, text: html_to_text(&body) })
+    }
+
+    /// Whether an address really works (owner request 2026-11-30): the site
+    /// answers with success, a picture is a picture, a page is not a "page
+    /// not found" page that still answers 200, and a YouTube video exists.
+    /// `Err` says why it does not work.
+    pub fn check(&self, url: &str, picture: bool) -> Result<(), String> {
+        check_address(url, self.allow_local).map_err(|e| e.to_string())?;
+        if let Some(id) = youtube_id(url) {
+            let probe = format!("https://www.youtube.com/oembed?format=json&url=https://www.youtube.com/watch?v={id}");
+            let resp = self.checker.get(&probe).call().map_err(|e| format!("the site did not answer ({e})"))?;
+            return match resp.status().as_u16() {
+                200 => Ok(()),
+                s => Err(format!("YouTube says this video does not exist or cannot be shown (HTTP {s})")),
+            };
+        }
+        let resp = self
+            .checker
+            .get(url)
+            .header("Accept", if picture { "image/*,*/*;q=0.5" } else { "text/html,*/*;q=0.5" })
+            .call()
+            .map_err(|e| format!("the site did not answer ({e})"))?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status}{}", if status == 404 || status == 410 { ", the page does not exist" } else { "" }));
+        }
+        let final_url = resp.get_uri().to_string();
+        check_address(&final_url, self.allow_local).map_err(|e| e.to_string())?;
+        let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+        if picture {
+            return if ctype.starts_with("image/") { Ok(()) } else { Err(format!("not a picture (the site sent {})", if ctype.is_empty() { "no type".into() } else { ctype })) };
+        }
+        if ctype.contains("html") {
+            let head = resp.into_body().with_config().limit(64 * 1024).lossy_utf8(true).read_to_string().unwrap_or_default();
+            let title = between(&head, "<title", "</title>").map(|t| t.split_once('>').map_or(t, |x| x.1).to_ascii_lowercase()).unwrap_or_default();
+            let soft = ["page not found", "404", "not found", "does not exist", "doesn't exist", "no longer available", "page unavailable"];
+            if soft.iter().any(|p| title.contains(p)) {
+                return Err(format!("the site shows a \"not found\" page ({})", title.trim().chars().take(80).collect::<String>()));
+            }
+        }
+        Ok(())
     }
 
     fn get(&self, url: &str) -> Result<(String, String, String), WebError> {
@@ -119,6 +162,62 @@ fn agent() -> ureq::Agent {
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Lu/0.1")
         .build()
         .into()
+}
+
+fn checker() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(6)))
+        .timeout_global(Some(Duration::from_secs(12)))
+        .max_redirects(5)
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Lu/0.1")
+        .build()
+        .into()
+}
+
+/// The video ID of a YouTube address.
+pub fn youtube_id(url: &str) -> Option<String> {
+    let l = url.trim();
+    let id = if let Some(r) = l.split("youtube.com/watch?").nth(1) {
+        r.split('&').find_map(|kv| kv.strip_prefix("v="))?.to_owned()
+    } else if let Some(r) = l.split("youtu.be/").nth(1).or_else(|| l.split("youtube.com/shorts/").nth(1)).or_else(|| l.split("youtube.com/embed/").nth(1)) {
+        r.split(['?', '&', '/', '#']).next()?.to_owned()
+    } else {
+        return None;
+    };
+    (id.len() >= 6 && id.len() <= 20 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).then_some(id)
+}
+
+/// The addresses in an answer: (address, shown as a picture or video).
+pub fn answer_links(text: &str) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut i = 0;
+    while let Some(off) = text[i..].find("http") {
+        let at = i + off;
+        let rest = &text[at..];
+        if !(rest.starts_with("http://") || rest.starts_with("https://")) {
+            i = at + 4;
+            continue;
+        }
+        let end = rest.find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '<' | '>' | '`' | ']' | '\'' )).unwrap_or(rest.len());
+        let url = rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?']).to_owned();
+        let before = &text[..at];
+        // ![alt](url) and a gallery's "src": pictures (and videos).
+        let picture = match before.strip_suffix("](") {
+            // ![alt](url): the alt text has no "]" and no line break.
+            Some(stem) => stem.rfind("![").is_some_and(|p| !stem[p + 2..].contains([']', '\n'])),
+            // A gallery item: "src": "url".
+            None => {
+                let b = before.trim_end_matches('"').trim_end();
+                b.ends_with("\"src\":") || b.ends_with("\"src\" :")
+            }
+        };
+        if url.len() > 10 && !out.iter().any(|(u, _)| *u == url) {
+            out.push((url, picture));
+        }
+        i = at + end.max(4);
+    }
+    out
 }
 
 /// Only http(s), and not this PC or the local network (unless `allow_local`).

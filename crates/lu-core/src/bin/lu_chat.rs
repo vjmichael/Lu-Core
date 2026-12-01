@@ -116,7 +116,7 @@ fn run() -> Result<(), String> {
         eprintln!("(skipped {f})");
     }
     eprintln!("Ready on {} {}. Workspace: {}. Type /quit to leave.\n", engine.build.variant.as_str(), engine.build.version, workspace.display());
-    let chat = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: Some(&env), profile: None, config: ChatConfig::new(&workspace), cancel: Default::default(), approve: None, pause: None, results: None, web: None, links: Default::default(), before_batch: None, run_env: None, batched: Default::default() };
+    let chat = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: Some(&env), profile: None, config: ChatConfig::new(&workspace), cancel: Default::default(), approve: None, results: None, web: None, links: Default::default(), before_batch: None, run_env: None, batched: Default::default() };
     let stdin = io::stdin();
     loop {
         eprint!("you> ");
@@ -142,6 +142,7 @@ fn run() -> Result<(), String> {
             ChatEvent::ActionFinished { ok, .. } => eprint!("{}", if ok { " ok\n" } else { " failed\n" }),
             ChatEvent::Held { what, reason, .. } => eprint!("\n  [held: {what}: {reason}]\n"),
             ChatEvent::FileTouched { .. } => {}
+            ChatEvent::Replace { reason } => eprint!("\n  [{reason}]\n"),
             ChatEvent::LoopNotice { reason } => eprint!("\n  [looks stuck: {reason}]\n"),
             ChatEvent::Done => {}
         });

@@ -180,7 +180,7 @@ Each item says where it can be tested. A test that has not run is reported as no
 | Output cap | Large output is trimmed with a clear note and the full output is stored | Linux |
 | External code held | A downloaded script does not run until the user decides | Linux |
 | Loop guard | Repeated failed repairs trigger a restore and stop the model | Linux |
-| Loop guard D7/D8 | A stuck turn is noticed, then paused for Continue or Stop; unattended tasks notice only; each switch off disables its protection fully | Linux |
+| Loop guard D7, D8, D12 | A stuck turn is noticed twice, then ended by itself; new information resets; unattended tasks notice only; each switch off disables its protection fully | Linux |
 | Minimal surface | Qwen 3.8 completes a real task, such as making a Word document, with only the command line and file access | Owner's machine, R9700 |
 | Windows cleanup | Descendant processes end with the Job Object | Owner's machine |
 
@@ -202,16 +202,14 @@ A held action stops at the origin check. A failed check restores the snapshot, a
 
 Approved 2026-11-27, values set 2026-11-30 (Lu-IDE `docs/OWNER_ANSWERS_2026-11-30.md`). Implemented in `loop_guard.rs` and `chat.rs`.
 
-- Token loops: a reply, or its thinking, that repeats itself is cut. Settings switch "Cut replies that repeat themselves" (`loop_guard_tokens`), on by default.
+- Token loops: a reply, or its thinking, that repeats itself is cut. Settings switch "Stop endless token loops" (`loop_guard_tokens`), on by default.
 - Tool-call loops: progress decides, not how often a tool is used.
   - The same request with the same result within W = 8 actions: the second time the model is told; the third time (K = 3) the turn looks stuck.
   - W = 8 actions in a row that bring nothing not already seen in the turn: stuck.
-  - 300 actions or 150 model replies: Lu checks in (same as stuck).
-- When stuck, the model is told to try a different approach, and then by mode:
-  - Pause (default): the turn waits, with no time limit, for the user's Continue or Stop. Continue counts afresh. Nothing is undone.
-  - Notice (a task marked unattended, see `UNATTENDED_RUN_SPEC.md`): the notice is logged and shown, and the turn goes on.
-  - Off: the Settings switch "Pause answers that look stuck" (`loop_guard_tools`) is off; no notices, pauses or ceilings.
-- The switches are global and the master; a task may only change Pause to Notice.
-- Without anyone to ask (tests, tools with no window) a stuck turn in Pause mode ends and says why.
+- When stuck (owner decision D12, 2026-11-30: automatic, no manual step), by mode:
+  - Auto (default): the model is told to try a different approach. A second detection with nothing new in between brings a stronger notice; a third ends the turn, and the answer says why. New information at any point resets the count. No pause, no Continue button, no limit on the number of actions or replies.
+  - Notice (a task marked unattended, see `UNATTENDED_RUN_SPEC.md`): notices only; the supervisor decides when to stop.
+  - Off: the Settings switch "Stop endless tool-call loops" (`loop_guard_tools`) is off; nothing is noticed or ended.
+- The switches are global and the master; a task may only change Auto to Notice.
 - Restore is not the loop guard's job (D6); the IDE does it.
 - Not yet: the shared sameness normalization list (IDE-05 Q4) is not written; results are compared exactly. Unattended tasks do not exist in Lu yet, so Notice mode is reachable only from code.

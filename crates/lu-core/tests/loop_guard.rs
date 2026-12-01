@@ -126,10 +126,8 @@ fn stream_guard_stops_repetition_but_not_normal_text() {
 
 /// One action: observe, then its result.
 fn act(g: &mut ToolLoopGuard, kind: &str, text: &str, output: &str) -> ToolLoopVerdict {
-    match g.observe(kind, text) {
-        ToolLoopVerdict::Continue => g.result(kind, text, output),
-        stop => stop,
-    }
+    g.observe(kind, text);
+    g.result(kind, text, output)
 }
 
 #[test]
@@ -203,15 +201,20 @@ fn tool_guard_counts_afresh_after_a_reset() {
 #[test]
 fn loop_switches_are_the_master_and_unattended_tasks_only_notice() {
     use lu_core::loop_guard::ToolLoopMode;
-    assert_eq!(ToolLoopMode::from_setting(true, false), ToolLoopMode::Pause);
+    assert_eq!(ToolLoopMode::from_setting(true, false), ToolLoopMode::Auto);
     assert_eq!(ToolLoopMode::from_setting(true, true), ToolLoopMode::Notice);
     assert_eq!(ToolLoopMode::from_setting(false, true), ToolLoopMode::Off);
     assert_eq!(ToolLoopMode::from_setting(false, false), ToolLoopMode::Off);
 }
 
 #[test]
-fn tool_guard_has_a_safety_ceiling() {
-    let mut busy = ToolLoopGuard::new(ToolLoopLimits { per_turn: 50, ..ToolLoopLimits::default() });
-    let last = (0..50).map(|n| busy.observe("read", &format!("file_{n}.rs"))).last().unwrap();
-    assert_eq!(last, ToolLoopVerdict::TooManyActions { count: 50 });
+fn progress_after_a_reset_is_seen() {
+    let mut g = ToolLoopGuard::new(ToolLoopLimits::default());
+    act(&mut g, "read_file", "a", "x");
+    g.reset();
+    assert!(!g.progressed());
+    act(&mut g, "read_file", "a", "x");
+    assert!(!g.progressed(), "the same result again is not progress");
+    act(&mut g, "read_file", "b", "something new");
+    assert!(g.progressed());
 }

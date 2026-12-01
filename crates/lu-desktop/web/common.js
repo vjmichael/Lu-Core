@@ -172,6 +172,74 @@ function mediaLine(line) {
   return null;
 }
 
+// ---------------------------------------------------------------- choices
+
+// Lu can ask with buttons or a short questionnaire: a ```choices block of
+// JSON. One question with plain options: buttons, a click answers. Several
+// questions, several answers, or typed answers: a small form. The answer
+// goes back as the user's own message (the window sets the sender).
+let choiceSender = null;
+export function onChoice(fn) { choiceSender = fn; }
+
+function parseChoices(src) {
+  const o = JSON.parse(src);
+  const qs = Array.isArray(o.questions) ? o.questions : [o];
+  const questions = qs.slice(0, 8).map((q) => ({
+    question: String(q.question || q.text || "").slice(0, 300),
+    options: (Array.isArray(q.options) ? q.options : []).slice(0, 8).map((x) => String(typeof x === "object" && x ? x.label ?? x.value ?? "" : x).slice(0, 120)).filter(Boolean),
+    multiple: !!q.multiple,
+    other: !!q.other || q.type === "text",
+    text: q.type === "text" || !Array.isArray(q.options) || !q.options.length,
+  })).filter((q) => q.question);
+  if (!questions.length) throw new Error("no question");
+  return { title: String(o.title || "").slice(0, 200), questions };
+}
+
+function drawChoices(c) {
+  const box = el("div", { class: "choices" });
+  if (c.title) box.append(el("div", { class: "choices-title", text: c.title }));
+  const send = (text) => {
+    if (!choiceSender) return;
+    box.classList.add("answered");
+    for (const x of box.querySelectorAll("button, input, textarea")) x.disabled = true;
+    choiceSender(text);
+  };
+  const single = c.questions.length === 1 && !c.questions[0].multiple && !c.questions[0].text && !c.questions[0].other;
+  if (single) {
+    const q = c.questions[0];
+    box.append(el("div", { class: "choices-q", text: q.question }));
+    box.append(el("div", { class: "choices-buttons" }, q.options.map((o, i) => el("button", { class: "btn" + (i === 0 ? " primary" : ""), onclick: (e) => { e.currentTarget.classList.add("chosen"); send(o); } }, o))));
+    return box;
+  }
+  const fields = [];
+  c.questions.forEach((q, n) => {
+    const block = el("div", { class: "choices-block" }, el("div", { class: "choices-q", text: `${c.questions.length > 1 ? n + 1 + ". " : ""}${q.question}` }));
+    const name = `q${Math.random().toString(36).slice(2)}`;
+    const inputs = q.options.map((o) => {
+      const input = el("input", { type: q.multiple ? "checkbox" : "radio", name, value: o });
+      block.append(el("label", { class: "choices-opt" }, input, el("span", { text: o })));
+      return input;
+    });
+    let other = null;
+    if (q.other || q.text) {
+      other = el("input", { class: "input", placeholder: q.text ? "Your answer" : "Other (type your own)" });
+      block.append(other);
+    }
+    fields.push(() => {
+      const picked = inputs.filter((x) => x.checked).map((x) => x.value);
+      if (other && other.value.trim()) picked.push(other.value.trim());
+      return [q.question, picked.join(", ")];
+    });
+    box.append(block);
+  });
+  box.append(el("div", { class: "choices-buttons" }, el("button", { class: "btn primary", onclick: () => {
+    const answers = fields.map((f) => f());
+    if (answers.every(([, a]) => !a)) return;
+    send(answers.length === 1 ? answers[0][1] : answers.map(([q, a]) => `${q}\n→ ${a || "(no answer)"}`).join("\n"));
+  } }, "Send answers")));
+  return box;
+}
+
 export function renderReply(text, into) {
   into.textContent = "";
   const lines = text.split("\n");
@@ -189,6 +257,12 @@ export function renderReply(text, into) {
       while (i < lines.length && !lines[i].startsWith("```")) code.push(lines[i++]);
       const closed = i < lines.length;
       i++;
+      if (lang === "choices" || lang === "questions") {
+        if (!closed) { into.append(el("div", { class: "chart chart-wait", text: "Preparing a question…" })); continue; }
+        try { into.append(drawChoices(parseChoices(code.join("\n")))); }
+        catch { into.append(el("pre", {}, el("code", { text: code.join("\n") }))); }
+        continue;
+      }
       if (lang === "gallery") {
         if (!closed) { into.append(el("div", { class: "chart chart-wait", text: "Putting pictures together…" })); continue; }
         try { into.append(drawGallery(parseGallery(code.join("\n")))); }

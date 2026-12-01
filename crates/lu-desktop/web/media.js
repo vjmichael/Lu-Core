@@ -86,8 +86,9 @@ export function mediaItem({ src, caption }) {
   }
   if (!/^https?:\/\//i.test(src)) { fig.append(make("div", { class: "note-line", text: `Not shown: ${src}` })); return fig; }
   // From the web: wait for the user, unless they chose to show web media at once.
-  let auto = false;
-  try { auto = localStorage.getItem("lu-web-media") === "auto"; } catch {}
+  // Embedded by default (owner, 2026-11-30); the Settings menu can make web media wait for a click.
+  let auto = true;
+  try { auto = localStorage.getItem("lu-web-media") !== "click"; } catch {}
   if (auto) { show(src); return fig; }
   let host = "";
   try { host = new URL(src).hostname; } catch {}

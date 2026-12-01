@@ -56,7 +56,7 @@ macro_rules! lu {
         let work = $dir.join("work");
         let files = FileAccess::new(&rec, &snapshots, &gate, WorkingScope::new(std::slice::from_ref(&work)).unwrap(), SnapshotLimits::default());
         let runner = CommandRunner::new(&rec, &snapshots, &gate, SnapshotLimits::default(), &$dir.join("lu-data/runner")).unwrap();
-        let $chat = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: None, profile: None, config: ChatConfig::new(&work), cancel: Default::default(), approve: None, pause: None, results: None, web: None, links: Default::default(), before_batch: None, run_env: None, batched: Default::default() };
+        let $chat = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: None, profile: None, config: ChatConfig::new(&work), cancel: Default::default(), approve: None, results: None, web: None, links: Default::default(), before_batch: None, run_env: None, batched: Default::default() };
     };
 }
 
@@ -347,14 +347,14 @@ fn fitting_every_round_keeps_the_users_message() {
 /// A model that keeps asking for the same file and getting the same answer.
 const STUCK: &str = r#"AGAIN TOOL:read_file:{"path":"same.txt"}"#;
 
-fn stuck_turn(name: &str, mode: lu_core::loop_guard::ToolLoopMode, pause: Option<&lu_core::chat::Pauser>) -> (lu_core::chat::TurnOutcome, Vec<String>, u32) {
+fn stuck_turn(name: &str, mode: lu_core::loop_guard::ToolLoopMode) -> (lu_core::chat::TurnOutcome, Vec<String>, u32) {
     let dir = base(name);
     fs::write(dir.join("work/same.txt"), "unchanged").unwrap();
     let mut e = engine(&dir);
     lu!(dir, chat, book);
     let mut config = ChatConfig::new(&dir.join("work"));
     config.tool_loop = mode;
-    let chat = ChatLoop { config, pause, ..chat };
+    let chat = ChatLoop { config, ..chat };
     let mut notices = Vec::new();
     let out = chat.turn(&mut e, STUCK, &mut |ev| if let ChatEvent::LoopNotice { reason } = ev { notices.push(reason) }).unwrap();
     let actions = out.actions;
@@ -364,38 +364,19 @@ fn stuck_turn(name: &str, mode: lu_core::loop_guard::ToolLoopMode, pause: Option
 }
 
 #[test]
-fn a_stuck_turn_pauses_and_stop_ends_it() {
-    use std::cell::RefCell;
-    let asked = RefCell::new(Vec::new());
-    let stop = |why: &str| {
-        asked.borrow_mut().push(why.to_owned());
-        false
-    };
-    let (out, _, actions) = stuck_turn("stuck-stop", lu_core::loop_guard::ToolLoopMode::Pause, Some(&stop));
-    assert_eq!(asked.borrow().len(), 1, "asked once");
-    assert!(asked.borrow()[0].contains("same thing 3 times"), "{:?}", asked.borrow());
-    assert!(out.stopped.as_deref().unwrap().contains("you chose to stop"), "{:?}", out.stopped);
-    assert_eq!(actions, 3);
+fn a_stuck_turn_gets_two_notices_then_ends_by_itself() {
+    // D12: automatic. Three repeats -> notice; three more -> second notice;
+    // three more with nothing new -> the turn ends. No pause, no click.
+    let (out, notices, actions) = stuck_turn("stuck-auto", lu_core::loop_guard::ToolLoopMode::Auto);
+    assert_eq!(notices.len(), 3, "{notices:?}");
+    assert_eq!(actions, 9);
+    let why = out.stopped.as_deref().unwrap();
+    assert!(why.contains("same thing 3 times") && why.contains("Lu ended the turn"), "{why}");
 }
 
 #[test]
-fn a_stuck_turn_goes_on_when_the_user_says_continue() {
-    use std::cell::Cell;
-    let asked = Cell::new(0);
-    let go_on = |_: &str| {
-        asked.set(asked.get() + 1);
-        true
-    };
-    let (out, _, actions) = stuck_turn("stuck-go", lu_core::loop_guard::ToolLoopMode::Pause, Some(&go_on));
-    assert!(out.stopped.is_none(), "{:?}", out.stopped);
-    assert_eq!(actions, 30, "the fake model stops on its own after 30 requests");
-    assert_eq!(asked.get(), 10, "asked once per 3 repeats, counting afresh after each Continue");
-}
-
-#[test]
-fn an_unattended_stuck_turn_is_noticed_never_paused() {
-    let never = |_: &str| -> bool { panic!("unattended turns never pause") };
-    let (out, notices, actions) = stuck_turn("stuck-notice", lu_core::loop_guard::ToolLoopMode::Notice, Some(&never));
+fn an_unattended_stuck_turn_is_noticed_never_ended() {
+    let (out, notices, actions) = stuck_turn("stuck-notice", lu_core::loop_guard::ToolLoopMode::Notice);
     assert!(out.stopped.is_none(), "{:?}", out.stopped);
     assert_eq!(actions, 30);
     assert_eq!(notices.len(), 10);
@@ -403,17 +384,9 @@ fn an_unattended_stuck_turn_is_noticed_never_paused() {
 
 #[test]
 fn with_the_switch_off_nothing_is_flagged() {
-    let never = |_: &str| -> bool { panic!("the switch is off") };
-    let (out, notices, actions) = stuck_turn("stuck-off", lu_core::loop_guard::ToolLoopMode::Off, Some(&never));
+    let (out, notices, actions) = stuck_turn("stuck-off", lu_core::loop_guard::ToolLoopMode::Off);
     assert!(out.stopped.is_none() && notices.is_empty());
     assert_eq!(actions, 30);
-}
-
-#[test]
-fn without_anyone_to_ask_a_stuck_turn_ends() {
-    let (out, _, actions) = stuck_turn("stuck-nobody", lu_core::loop_guard::ToolLoopMode::Pause, None);
-    assert!(out.stopped.as_deref().unwrap().contains("nobody was there"), "{:?}", out.stopped);
-    assert_eq!(actions, 3);
 }
 
 #[test]
@@ -493,6 +466,36 @@ fn commands_get_the_capture_environment_and_the_pipeline_its_job_folder() {
     assert_eq!(asked.borrow().len(), 1);
     assert_eq!(asked.borrow()[0].1, 300, "the command's time limit");
     assert_eq!(*got.borrow(), Some((Some(job), true)), "the variable reached the command and the job folder the pipeline");
+    let _ = book;
+    let _ = e.unload();
+}
+
+
+#[test]
+fn an_answer_with_a_dead_link_is_written_again_and_what_still_fails_is_said() {
+    // The stand-in model repeats the message: its answer carries a link
+    // that cannot work (Lu's web never opens this PC).
+    let dir = base("links");
+    let mut e = engine(&dir);
+    lu!(dir, chat, book);
+    let mut replaced = Vec::new();
+    let out = chat.turn(&mut e, "look at https://127.0.0.1:9/nothing please", &mut |ev| if let ChatEvent::Replace { reason } = ev { replaced.push(reason) }).unwrap();
+    assert_eq!(replaced.len(), 1, "one rewrite only");
+    assert!(replaced[0].contains("1 link"), "{replaced:?}");
+    assert!(out.answer.contains("Lu could not confirm"), "{}", out.answer);
+    let _ = book;
+    let _ = e.unload();
+}
+
+#[test]
+fn an_answer_with_no_links_is_not_checked() {
+    let dir = base("nolinks");
+    let mut e = engine(&dir);
+    lu!(dir, chat, book);
+    let mut replaced = 0;
+    let out = chat.turn(&mut e, "hello there", &mut |ev| if let ChatEvent::Replace { .. } = ev { replaced += 1 }).unwrap();
+    assert_eq!(replaced, 0);
+    assert!(!out.answer.contains("could not confirm"));
     let _ = book;
     let _ = e.unload();
 }

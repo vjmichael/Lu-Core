@@ -105,15 +105,16 @@ impl StreamLoopGuard {
 
 // ---------------------------------------------------------------- tools
 
-/// What Lu does when a turn looks stuck (owner decisions D7, D8 and IDE-02
-/// Q10, 2026-11-27 and 2026-11-30). Lu never ends a turn on its own for
-/// this: the model is told first, then the user decides.
+/// What Lu does when a turn looks stuck (owner decisions D7, D8, IDE-02
+/// Q10 and, on 2026-11-30, D12: automatic, no manual step). Progress
+/// decides, never a count of calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToolLoopMode {
-    /// Tell the model, then pause the turn until the user picks Continue or
-    /// Stop. The default.
+    /// Tell the model to change approach; if two notices in a row bring
+    /// nothing new, end the turn and say why. No pause, no click. The
+    /// default.
     #[default]
-    Pause,
+    Auto,
     /// For unattended tasks: tell the model to try a different approach and
     /// keep going; nobody is there to click Continue.
     Notice,
@@ -123,13 +124,13 @@ pub enum ToolLoopMode {
 }
 impl ToolLoopMode {
     /// The Settings value ("on" or "off"), with a task's override (an
-    /// unattended task logs and notices instead of pausing). The switch is
-    /// the master: off stays off.
+    /// unattended task only notices; its supervisor decides when to stop).
+    /// The switch is the master: off stays off.
     pub fn from_setting(switch_on: bool, unattended: bool) -> Self {
         match (switch_on, unattended) {
             (false, _) => Self::Off,
             (true, true) => Self::Notice,
-            (true, false) => Self::Pause,
+            (true, false) => Self::Auto,
         }
     }
 }
@@ -145,12 +146,10 @@ pub struct ToolLoopLimits {
     /// Actions in a row that brought nothing not already seen this turn
     /// (the owner's W = 8, IDE-02 Q9).
     pub stale_streak: u32,
-    /// Actions in one turn before Lu checks in (a pause, not a stop).
-    pub per_turn: u32,
 }
 impl Default for ToolLoopLimits {
     fn default() -> Self {
-        Self { same_result: 3, window: 8, stale_streak: 8, per_turn: 300 }
+        Self { same_result: 3, window: 8, stale_streak: 8 }
     }
 }
 
@@ -165,8 +164,6 @@ pub enum ToolLoopVerdict {
     NoProgress { count: u32 },
     /// `streak` actions in a row brought nothing new: stuck as well.
     Stalled { streak: u32 },
-    /// The turn has made `count` actions: check in with the user.
-    TooManyActions { count: u32 },
 }
 
 /// Watches whether a turn's actions make progress. Many calls to the same
@@ -183,6 +180,8 @@ pub struct ToolLoopGuard {
     results: std::collections::HashSet<u64>,
     stale: u32,
     total: u32,
+    /// Something new came since the last reset (progress).
+    fresh: bool,
 }
 fn quick_hash(parts: &[&str]) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -200,16 +199,17 @@ impl ToolLoopGuard {
         self.actions.clear();
         self.stale = 0;
         self.total = 0;
+        self.fresh = false;
     }
-    /// Call before running each proposed action; anything but `Continue`
-    /// means check in.
-    pub fn observe(&mut self, _kind: &str, _text: &str) -> ToolLoopVerdict {
+    /// Whether anything new came since the last reset: after a notice, new
+    /// information means the model found its way again.
+    pub fn progressed(&self) -> bool {
+        self.fresh
+    }
+    /// Call before running each proposed action (it counts the action, for
+    /// the window in which a repeat still counts). Never a limit by itself.
+    pub fn observe(&mut self, _kind: &str, _text: &str) {
         self.total += 1;
-        if self.total >= self.limits.per_turn {
-            ToolLoopVerdict::TooManyActions { count: self.total }
-        } else {
-            ToolLoopVerdict::Continue
-        }
     }
     /// Call with each action's result. `Nudge` means tell the model it got
     /// this before; `NoProgress` and `Stalled` mean the turn looks stuck.
@@ -230,6 +230,9 @@ impl ToolLoopGuard {
         // Anything not seen this turn is progress, from any tool.
         let new = self.results.insert(quick_hash(&[kind, output]));
         self.stale = if new { 0 } else { self.stale + 1 };
+        if new && repeats == 1 {
+            self.fresh = true;
+        }
         if repeats >= self.limits.same_result {
             ToolLoopVerdict::NoProgress { count: repeats }
         } else if self.stale >= self.limits.stale_streak {
