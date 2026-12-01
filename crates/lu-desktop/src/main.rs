@@ -32,6 +32,7 @@ use lu_core::results;
 use lu_core::checkpoints;
 use lu_core::crash;
 use lu_core::sandbox;
+use lu_core::toolchains;
 use lu_core::loop_guard::ToolLoopMode;
 use lu_core::{
     ansf::AnsfStore,
@@ -79,6 +80,8 @@ struct Base {
     checkpoints: checkpoints::CheckpointStore,
     /// The WSL2 sandbox's last self-test and tool registry (IDE-03).
     sandbox: sandbox::SandboxStore,
+    /// Languages and where their compilers are (the IDE settings' registry).
+    toolchains: toolchains::ToolchainStore,
 }
 const CONTROL: &str = "c-00000000000000000000000000000001";
 
@@ -105,6 +108,7 @@ impl Base {
             results: results::ResultStore::open(&data.join("results.sqlite"))?,
             checkpoints: checkpoints::CheckpointStore::open(&data.join("checkpoints")).map_err(|e| e.to_string())?,
             sandbox: { std::fs::create_dir_all(data.join("sandbox")).map_err(|e| e.to_string())?; sandbox::SandboxStore::open(&data.join("sandbox").join("sandbox.sqlite")).map_err(|e| e.to_string())? },
+            toolchains: toolchains::ToolchainStore::open(&data.join("toolchains.sqlite"))?,
             data: data.to_path_buf(),
         })
     }
@@ -601,6 +605,15 @@ fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, mode
     // The project in the work folder, detected fresh each turn (a project
     // the model made in the last turn is seen in this one).
     config.project = project::summary(&project_profile_of(base, &workspace));
+    // Where the compilers are (the IDE settings' registry), outside the
+    // sandbox; inside it the sandbox's own tool list is given below.
+    if sandbox::route_for(&workspace).is_none() {
+        let reg = toolchains::summary(&base.toolchains.list().unwrap_or_default());
+        if !reg.is_empty() {
+            config.project.push_str(if config.project.is_empty() { "" } else { "\n" });
+            config.project.push_str(&reg);
+        }
+    }
     // In the sandbox: what is installed there (owner answer IDE-04 Q1).
     if sandbox::route_for(&workspace).is_some() {
         let line = sandbox::registry_line(&base.sandbox.tools(sandbox::DISTRO).unwrap_or_default());
@@ -680,7 +693,7 @@ fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, mode
     let results = move |done: &results::Finished, cwd: &Path, out: Option<&Path>| -> Option<String> { pipeline(&results_app, base, Some(&results_chat), done, cwd, out) };
     // IDE-07: the crash capture environment for each command.
     let run_env = move |cwd: &Path, timeout_s: u64, call_id: &str| capture_env_for(base, cwd, timeout_s, call_id);
-    let lp = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: Some(&base.environment), profile: None, config, cancel, approve: Some(&approve), results: Some(&results), web: None, links: Default::default(), looked_at: Default::default(), before_batch: Some(&before_batch), run_env: Some(&run_env), batched: Default::default() };
+    let lp = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: Some(&base.environment), profile: None, config, cancel, approve: Some(&approve), results: Some(&results), web: None, links: Default::default(), looked_at: Default::default(), toolchains: Some(&base.toolchains), before_batch: Some(&before_batch), run_env: Some(&run_env), batched: Default::default() };
     let chat_id = chat.to_owned();
     if let Ok(mut l) = LIVE.lock() {
         l.insert(chat_id.clone(), String::new());
@@ -1178,6 +1191,34 @@ fn save_pasted(app: State<App>, data: String, kind: String) -> R<String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
+fn toolchain_json(t: &toolchains::Toolchain) -> Value {
+    json!({"id": t.id, "language": t.language, "name": t.name, "path": t.path, "version": t.version, "source": t.source.as_str()})
+}
+
+/// The compiler registry, for the IDE settings' Languages tab.
+#[tauri::command]
+fn toolchains_list(app: State<App>) -> R<Value> {
+    Ok(Value::Array(app.base.toolchains.list()?.iter().map(toolchain_json).collect()))
+}
+
+/// Look for installed compilers again.
+#[tauri::command]
+async fn toolchains_detect(app: State<'_, App>) -> R<usize> {
+    app.base.toolchains.detect()
+}
+
+/// The user adds or edits a row: the program is checked and its version read.
+#[tauri::command]
+fn toolchain_save(app: State<App>, id: Option<i64>, language: String, name: String, path: String) -> R<Value> {
+    let t = app.base.toolchains.save(id, &language, &name, &path, toolchains::Source::User)?;
+    Ok(toolchain_json(&t))
+}
+
+#[tauri::command]
+fn toolchain_remove(app: State<App>, id: i64) -> R<()> {
+    app.base.toolchains.remove(id)
+}
+
 /// The conversation open in the main window, so the Code window always
 /// knows it (window messages alone were missed when it opened late).
 static OPEN_CHAT: Mutex<Option<String>> = Mutex::new(None);
@@ -1402,7 +1443,7 @@ fn project_profile_of(base: &Base, root: &Path) -> project::Profile {
         let tools = base.sandbox.tools(sandbox::DISTRO).unwrap_or_default();
         project::detect(root, &|tool| Some(tools.iter().any(|t| t.name == tool)))
     } else {
-        project::detect(root, &|tool| Some(lu_core::environment::find_on_path(tool).is_some()))
+        project::detect(root, &|tool| Some(base.toolchains.has(tool) || lu_core::environment::find_on_path(tool).is_some()))
     };
     let _ = base.overrides.apply(&mut p);
     p
@@ -2303,6 +2344,10 @@ fn main() {
             thread::spawn(move || model_thread(handle, base, thread_status, rx));
             let setup_handle = app.handle().clone();
             thread::spawn(move || setup_bundled(setup_handle, base));
+            // The compiler registry: refresh what is installed.
+            thread::spawn(move || {
+                let _ = base.toolchains.detect();
+            });
             let sandbox_handle = app.handle().clone();
             thread::spawn(move || sandbox_start(sandbox_handle, base));
             webview_data(WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))).title("Lu").inner_size(1180.0, 760.0).min_inner_size(720.0, 480.0).build()?;
@@ -2311,7 +2356,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             library, new_chat, rename_chat, delete_chat, new_folder, rename_folder, delete_folder, move_chat, search_chats, chat_messages, trash, restore_chat, erase_chat, send_message, chat_live, stop_chat, answer_approval,
             model_status, load_model, unload_model, models, save_model_settings, rename_model, remove_model, delete_model, import_model, scan_models,
-            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, project_profile, project_set, project_checkpoints, checkpoint_restore, checkpoint_diff, checkpoint_pin, checkpoint_save, problems, set_automation, run_tests, stop_tests, investigate, crash_summary, clear_problems, run_file, save_pasted, pick_files, set_open_chat, open_chat_id, pasted_info, pasted_open, pasted_clear, sandbox_status, sandbox_create, sandbox_check, sandbox_repair, sandbox_install, sandbox_new_project, sandbox_use, sandbox_open, sandbox_backup, sandbox_delete, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
+            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, project_profile, project_set, project_checkpoints, checkpoint_restore, checkpoint_diff, checkpoint_pin, checkpoint_save, problems, set_automation, run_tests, stop_tests, investigate, crash_summary, clear_problems, run_file, save_pasted, pick_files, set_open_chat, open_chat_id, toolchains_list, toolchains_detect, toolchain_save, toolchain_remove, pasted_info, pasted_open, pasted_clear, sandbox_status, sandbox_create, sandbox_check, sandbox_repair, sandbox_install, sandbox_new_project, sandbox_use, sandbox_open, sandbox_backup, sandbox_delete, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
         ])
         .run(tauri::generate_context!())
         .expect("Lu failed to start");

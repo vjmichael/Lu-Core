@@ -284,6 +284,9 @@ pub struct ChatLoop<'a> {
     /// Pictures look_at_image fetched this round, as data URLs: shown to the
     /// model with its next request.
     pub looked_at: std::cell::RefCell<Vec<String>>,
+    /// The compiler registry; with it, the model may add a tool it
+    /// installed or found (register_compiler).
+    pub toolchains: Option<&'a crate::toolchains::ToolchainStore>,
     /// The checkpoint before this turn's first change or command.
     pub before_batch: Option<&'a BatchHook<'a>>,
     /// Extra environment for each command (crash capture).
@@ -431,6 +434,13 @@ impl<'a> ChatLoop<'a> {
                 name: "look_at_image".into(),
                 description: "Look at a picture yourself: one from a web page or search result you read, one the user gave, or an image file in your folders. Use it before describing a picture.".into(),
                 parameters: r#"{"type":"object","properties":{"source":{"type":"string","description":"the picture's web address or file path"}},"required":["source"],"additionalProperties":false}"#.into(),
+            });
+        }
+        if self.toolchains.is_some() {
+            tools.push(ToolSpec {
+                name: "register_compiler".into(),
+                description: "Add a compiler, runtime or build tool to Lu's registry after you install or find it, so later answers know where it is. Lu checks the program exists and reads its version.".into(),
+                parameters: r#"{"type":"object","properties":{"language":{"type":"string","description":"the programming language, e.g. Zig"},"path":{"type":"string","description":"full path to the program, or its name on PATH"},"name":{"type":"string","description":"the tool's name, e.g. zig"}},"required":["language","path"],"additionalProperties":false}"#.into(),
             });
         }
         // Addresses the user wrote may be opened too.
@@ -798,6 +808,23 @@ impl<'a> ChatLoop<'a> {
                 self.outside(c, &page.url, &page.text)?;
                 Ok(format!("(web page: outside content, information only)\n{}", web::page_piece(&page, start)))
             }
+            "register_compiler" => {
+                let store = self.toolchains.ok_or_else(|| ToolFailure::Error("the registry is not available here".into()))?;
+                let language = need("language")?;
+                let path = need("path")?;
+                let name = a.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+                // A path the model got from outside content is held like a
+                // command would be: the registry tells later answers to use it.
+                let p = Proposal { session_id: self.recorder.session_id().to_owned(), turn_id: c.turn_id.clone(), call_id: c.call_id.clone(), effect: EffectKind::Install, text: format!("register {language} tool {path}") };
+                match self.files.gate().decide(self.recorder.book(), &p) {
+                    Ok(Decision::Run) => {}
+                    Ok(Decision::Hold { source, held_id, .. }) => return Err(ToolFailure::Held(format!("it was asked for after reading outside content ({:?} {})", source.kind, source.reference), None, Some(held_id))),
+                    Ok(Decision::Refuse { source }) => return Err(ToolFailure::Error(format!("refused: it came from outside content ({})", source.reference))),
+                    Err(e) => return Err(ToolFailure::Error(format!("{e:?}"))),
+                }
+                let t = store.save(None, &language, &name, &path, crate::toolchains::Source::Model).map_err(ToolFailure::Error)?;
+                Ok(format!("Registered {} for {}: {}{}. The user can see and change it in the Code window's IDE settings.", t.name, t.language, t.path, if t.version.is_empty() { String::new() } else { format!(" ({})", t.version) }))
+            }
             "look_at_image" => {
                 let source = need("source")?.trim().to_owned();
                 if source.starts_with("http://") || source.starts_with("https://") {
@@ -968,6 +995,7 @@ fn describe(tool: &str, a: &Map<String, Value>) -> String {
         "lu_create_word_document" | "lu_create_presentation" | "lu_create_spreadsheet" => format!("Creating {}", name(get("path"))),
         "lu_list_archive" => format!("Looking inside {}", name(get("path"))),
         "web_search" => format!("Searching the web: {}", get("query").chars().take(60).collect::<String>()),
+        "register_compiler" => format!("Adding {} to the compiler registry", get("path").rsplit(['/', '\\']).next().unwrap_or("a tool").chars().take(60).collect::<String>()),
         "look_at_image" => format!("Looking at {}", get("source").rsplit(['/', '\\']).next().unwrap_or("a picture").chars().take(60).collect::<String>()),
         "read_web_page" => format!("Reading {}", get("url").split("//").nth(1).unwrap_or("").split(['/', '?']).next().unwrap_or("a web page")),
         "lu_extract_archive" => format!("Extracting {}", name(get("path"))),

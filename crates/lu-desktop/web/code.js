@@ -604,14 +604,15 @@ async function restore(c, path) {
 async function setChat(id) {
   state.chat = id || null;
   $("#chat-name").textContent = "";
+  // The history first; the title is only a label and may come after.
+  if (timeTab === "chat" && state.chat) { const b = $("#timeline"); b.textContent = ""; b.append(el("div", { class: "muted code-empty", text: "Loading…" })); }
+  drawTimeline();
   if (state.chat) {
-    try {
-      const lib = await call("library");
+    call("library").then((lib) => {
       const c = lib.chats.find((x) => x.id === state.chat);
       $("#chat-name").textContent = c ? c.title : "";
-    } catch {}
+    }).catch(() => {});
   }
-  drawTimeline();
 }
 
 on("open-tab", (id) => setChat(id));
@@ -654,3 +655,100 @@ $("#run-file").addEventListener("click", async () => {
   try { await call("run_file", { chat: state.chat, path: state.file.path }); toast("Running " + baseName(state.file.path) + "…"); }
   catch (e) { toast(String(e), 6000); }
 });
+
+// ---------------------------------------------------------------- resizing
+
+// The side panels can be made wider or narrower by dragging their inner
+// edge; the widths are remembered on this PC.
+(function resizable() {
+  const win = document.querySelector(".code-win");
+  const read = (k, d) => { try { return Number(localStorage.getItem(k)) || d; } catch { return d; } };
+  let left = read("lu-code-left", 240), right = read("lu-code-right", 300);
+  const apply = () => { win.style.gridTemplateColumns = `${left}px minmax(0, 1fr) ${right}px`; };
+  apply();
+  for (const side of ["left", "right"]) {
+    const grip = el("div", { class: `code-grip code-grip-${side}`, title: "Drag to resize" });
+    win.append(grip);
+    grip.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      grip.setPointerCapture(e.pointerId);
+      const startX = e.clientX, startW = side === "left" ? left : right;
+      const move = (ev) => {
+        const d = ev.clientX - startX;
+        const w = Math.max(180, Math.min(window.innerWidth * 0.5, side === "left" ? startW + d : startW - d));
+        if (side === "left") left = w; else right = w;
+        apply();
+        place();
+      };
+      const up = () => {
+        grip.removeEventListener("pointermove", move);
+        try { localStorage.setItem("lu-code-left", String(Math.round(left))); localStorage.setItem("lu-code-right", String(Math.round(right))); } catch {}
+      };
+      grip.addEventListener("pointermove", move);
+      grip.addEventListener("pointerup", up, { once: true });
+    });
+  }
+  const place = () => {
+    const l = document.querySelector(".code-grip-left"), r = document.querySelector(".code-grip-right");
+    l.style.left = `${12 + left + 2}px`;
+    r.style.right = `${12 + right + 2}px`;
+  };
+  place();
+})();
+
+// ---------------------------------------------------------------- IDE settings
+
+// The compiler registry: each language and where its compilers, runtimes
+// and package managers are. Lu fills it from what is installed; every
+// field can be edited; the model can add a tool it installed
+// (register_compiler), marked "added by the model".
+const idePane = $("#ide-pane");
+$("#ide-settings").addEventListener("click", () => { idePane.classList.toggle("hidden"); if (!idePane.classList.contains("hidden")) drawIde(); });
+$("#ide-close").addEventListener("click", () => idePane.classList.add("hidden"));
+addEventListener("keydown", (e) => { if (e.key === "Escape" && !idePane.classList.contains("hidden")) { e.stopPropagation(); idePane.classList.add("hidden"); } }, true);
+
+const sourceWords = { detected: "found by Lu", user: "set by you", model: "added by the model" };
+async function drawIde() {
+  const body = $("#ide-body");
+  let rows;
+  try { rows = await call("toolchains_list"); } catch (e) { body.textContent = ""; body.append(el("div", { class: "notice", text: String(e) })); return; }
+  body.textContent = "";
+  body.append(el("div", { class: "set-help", style: "margin:8px 0", text: "The programming languages Lu works with and where their compilers are. Lu and the model use these paths instead of searching. Projects are recognized from their own files (Project panel); this list is what is installed." }));
+  body.append(el("div", { style: "display:flex;gap:6px;margin-bottom:8px" },
+    el("button", { class: "btn primary code-cp-one", onclick: () => { addRow(null); } }, "Add a tool"),
+    el("button", { class: "btn ghost code-cp-one", onclick: async (e) => { e.currentTarget.disabled = true; e.currentTarget.textContent = "Looking…"; try { const n = await call("toolchains_detect"); toast(`Found ${n} tool${n === 1 ? "" : "s"} on this PC.`); } catch (err) { toast(String(err)); } drawIde(); } }, "Find installed tools")));
+  const list = el("div", { id: "ide-rows" });
+  body.append(list);
+  let lang = null;
+  for (const t of rows) {
+    if (t.language !== lang) { lang = t.language; list.append(el("div", { class: "set-section", text: lang })); }
+    list.append(rowFor(t));
+  }
+  if (!rows.length) list.append(el("div", { class: "set-help", text: "No tools yet. Find installed tools, or add one." }));
+}
+
+// One editable row: language, tool name and path; Save checks the program.
+function rowFor(t) {
+  const lang = el("input", { class: "input", value: t?.language || "", placeholder: "Language, e.g. Zig" });
+  const name = el("input", { class: "input", value: t?.name || "", placeholder: "Tool, e.g. zig" });
+  const path = el("input", { class: "input mono", value: t?.path || "", placeholder: "Full path, or a name on PATH" });
+  const note = el("div", { class: "set-help", text: t ? `${t.version || "version unknown"} · ${sourceWords[t.source] || t.source}` : "New: Lu checks the program when you save." });
+  const save = el("button", { class: "btn code-cp-one", onclick: async () => {
+    save.disabled = true;
+    try { await call("toolchain_save", { id: t?.id ?? null, language: lang.value, name: name.value, path: path.value }); toast("Saved."); drawIde(); }
+    catch (e) { save.disabled = false; toast(String(e), 6000); }
+  } }, "Save");
+  const remove = el("button", { class: "btn ghost code-cp-one", onclick: async () => {
+    if (!t) { box.remove(); return; }
+    try { await call("toolchain_remove", { id: t.id }); drawIde(); } catch (e) { toast(String(e)); }
+  } }, "Remove");
+  const box = el("div", { class: "tool-row" },
+    el("div", { class: "tool-fields" }, lang, name), path, note, el("div", { class: "set-buttons" }, save, remove));
+  return box;
+}
+function addRow() {
+  const list = $("#ide-rows");
+  const r = rowFor(null);
+  list.prepend(r);
+  r.querySelector("input").focus();
+}

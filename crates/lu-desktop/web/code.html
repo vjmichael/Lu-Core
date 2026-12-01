@@ -11,7 +11,7 @@
        Syntax colours: Shiki 3.13.0 (MIT, vendor/shiki/LICENSE). -->
   <div class="code-win">
     <aside class="panel lit code-files">
-      <div class="code-roots"><select class="input" id="roots" title="Folder"></select><button class="btn ghost icon" id="refresh" title="Refresh the file list">⟳</button></div>
+      <div class="code-roots"><select class="input" id="roots" title="Folder"></select><button class="btn ghost icon" id="refresh" title="Refresh the file list">⟳</button><button class="btn ghost icon" id="ide-settings" title="IDE settings: languages and compilers">⚙</button></div>
       <div class="scroll code-tree" id="tree"></div>
       <div class="code-sandbox" id="sandbox"></div>
     </aside>
@@ -42,6 +42,11 @@
       <div class="scroll" id="timeline"></div>
     </aside>
   </div>
+  <aside class="panel lit settings-pane hidden" id="ide-pane" aria-label="IDE settings">
+    <div class="settings-head"><b>IDE settings</b><button class="btn ghost icon" id="ide-close" title="Close (Esc)">✕</button></div>
+    <div class="subtabs settings-tabs" id="ide-tabs"><button class="subtab on" data-t="languages">Languages</button></div>
+    <div class="settings-body scroll" id="ide-body"></div>
+  </aside>
   <script type="module" src="code.js"></script>
 </body>
 </html>

@@ -56,7 +56,7 @@ macro_rules! lu {
         let work = $dir.join("work");
         let files = FileAccess::new(&rec, &snapshots, &gate, WorkingScope::new(std::slice::from_ref(&work)).unwrap(), SnapshotLimits::default());
         let runner = CommandRunner::new(&rec, &snapshots, &gate, SnapshotLimits::default(), &$dir.join("lu-data/runner")).unwrap();
-        let $chat = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: None, profile: None, config: ChatConfig::new(&work), cancel: Default::default(), approve: None, results: None, web: None, links: Default::default(), looked_at: Default::default(), before_batch: None, run_env: None, batched: Default::default() };
+        let $chat = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: None, profile: None, config: ChatConfig::new(&work), cancel: Default::default(), approve: None, results: None, web: None, links: Default::default(), looked_at: Default::default(), toolchains: None, before_batch: None, run_env: None, batched: Default::default() };
     };
 }
 
@@ -517,6 +517,25 @@ fn a_model_that_can_see_opens_a_picture_itself() {
     // An invented web address is never opened.
     let out = chat.turn(&mut e, r#"TOOL:look_at_image:{"source":"https://made-up.example/x.png"}"#, &mut |_| {}).unwrap();
     assert!(out.answer.contains("only pictures from a page"), "{}", out.answer);
+    let _ = book;
+    let _ = e.unload();
+}
+
+#[test]
+fn the_model_can_add_a_compiler_and_it_is_marked_as_the_models() {
+    let dir = base("register");
+    let mut e = engine(&dir);
+    lu!(dir, chat, book);
+    let reg = lu_core::toolchains::ToolchainStore::open(&dir.join("toolchains.sqlite")).unwrap();
+    let chat = ChatLoop { toolchains: Some(&reg), ..chat };
+    let out = chat.turn(&mut e, r#"TOOL:register_compiler:{"language":"Version control","path":"git"}"#, &mut |_| {}).unwrap();
+    assert!(out.answer.contains("Registered git"), "{}", out.answer);
+    let rows = reg.list().unwrap();
+    assert_eq!((rows[0].language.as_str(), rows[0].source), ("Version control", lu_core::toolchains::Source::Model));
+    // A program that does not exist is not added.
+    let out = chat.turn(&mut e, r#"TOOL:register_compiler:{"language":"Zig","path":"C:/nowhere/zig.exe"}"#, &mut |_| {}).unwrap();
+    assert!(out.answer.contains("no program"), "{}", out.answer);
+    assert_eq!(reg.list().unwrap().len(), 1);
     let _ = book;
     let _ = e.unload();
 }

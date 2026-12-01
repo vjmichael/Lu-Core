@@ -459,3 +459,12 @@ table.grid tr:hover td { background: var(--panel-2); }
 .code-lastrun-head { display: flex; gap: 10px; align-items: baseline; padding: 6px 10px; cursor: pointer; font-size: 12.5px; }
 .code-lastrun-head .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .code-lastrun-out { margin: 0; padding: 6px 10px 8px; max-height: 220px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-word; border-top: 1px solid var(--seam); }
+
+.code-win { position: relative; }
+.code-grip { position: absolute; top: 12px; bottom: 12px; width: 8px; cursor: col-resize; z-index: 5; border-radius: 4px; }
+.code-grip:hover, .code-grip:active { background: var(--amber-wash); }
+
+.tool-row { display: flex; flex-direction: column; gap: 6px; padding: 10px 0; border-bottom: 1px solid var(--seam); }
+.tool-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.tool-row .input { width: 100%; font-size: 12.5px; }
+.tool-row .input.mono { font-family: var(--mono); font-size: 12px; }
