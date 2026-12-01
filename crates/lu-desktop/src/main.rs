@@ -31,6 +31,7 @@ use lu_core::project;
 use lu_core::results;
 use lu_core::checkpoints;
 use lu_core::crash;
+use lu_core::sandbox;
 use lu_core::loop_guard::ToolLoopMode;
 use lu_core::{
     ansf::AnsfStore,
@@ -76,6 +77,8 @@ struct Base {
     results: results::ResultStore,
     /// Project checkpoint stores (IDE-06).
     checkpoints: checkpoints::CheckpointStore,
+    /// The WSL2 sandbox's last self-test and tool registry (IDE-03).
+    sandbox: sandbox::SandboxStore,
 }
 const CONTROL: &str = "c-00000000000000000000000000000001";
 
@@ -101,6 +104,7 @@ impl Base {
             overrides: project::Overrides::open(&data.join("projects.sqlite"))?,
             results: results::ResultStore::open(&data.join("results.sqlite"))?,
             checkpoints: checkpoints::CheckpointStore::open(&data.join("checkpoints")).map_err(|e| e.to_string())?,
+            sandbox: { std::fs::create_dir_all(data.join("sandbox")).map_err(|e| e.to_string())?; sandbox::SandboxStore::open(&data.join("sandbox").join("sandbox.sqlite")).map_err(|e| e.to_string())? },
             data: data.to_path_buf(),
         })
     }
@@ -595,6 +599,11 @@ fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, mode
     // The project in the work folder, detected fresh each turn (a project
     // the model made in the last turn is seen in this one).
     config.project = project::summary(&project_profile_of(base, &workspace));
+    // In the sandbox: what is installed there (owner answer IDE-04 Q1).
+    if sandbox::route_for(&workspace).is_some() {
+        let line = sandbox::registry_line(&base.sandbox.tools(sandbox::DISTRO).unwrap_or_default());
+        config.project.push_str(&format!("\n[Lu: this project is in the WSL2 sandbox; commands run there as the user lu, in Linux. Paths inside are like /home/lu/projects/<name>.]{}", if line.is_empty() { String::new() } else { format!("\n{line}") }));
+    }
     // Pause and ask: the user has APPROVAL_SECONDS to answer, or the turn ends.
     let approve_chat = chat.to_owned();
     let approve_cancel = cancel.clone();
@@ -1179,7 +1188,10 @@ fn code_files(app: State<App>, dir: Option<String>) -> R<Value> {
         })
         .collect();
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
-    let roots: Vec<String> = std::iter::once(app.base.workspace()).chain(app.base.catalog.allowed_folders()).map(|p| p.to_string_lossy().into_owned()).collect();
+    let mut roots: Vec<String> = std::iter::once(app.base.workspace()).chain(app.base.catalog.allowed_folders()).map(|p| p.to_string_lossy().into_owned()).collect();
+    if sandbox::route_for(&sandbox::host_path(sandbox::DISTRO, "/home/lu")).is_some() {
+        roots.push(sandbox::host_path(sandbox::DISTRO, "/home/lu/projects").to_string_lossy().into_owned());
+    }
     Ok(json!({
         "dir": dir.to_string_lossy(),
         "parent": dir.parent().map(|p| p.to_string_lossy().into_owned()),
@@ -1308,7 +1320,13 @@ fn code_point(handle: AppHandle, app: State<App>, chat: Option<String>, path: St
 
 /// Detect a folder's project, with the user's own commands applied.
 fn project_profile_of(base: &Base, root: &Path) -> project::Profile {
-    let mut p = project::detect(root, &|tool| Some(lu_core::environment::find_on_path(tool).is_some()));
+    let mut p = if sandbox::route_for(root).is_some() {
+        // Inside the sandbox: what is installed there, not on this PC.
+        let tools = base.sandbox.tools(sandbox::DISTRO).unwrap_or_default();
+        project::detect(root, &|tool| Some(tools.iter().any(|t| t.name == tool)))
+    } else {
+        project::detect(root, &|tool| Some(lu_core::environment::find_on_path(tool).is_some()))
+    };
     let _ = base.overrides.apply(&mut p);
     p
 }
@@ -1340,6 +1358,273 @@ fn project_set(app: State<App>, root: String, folder: String, language: String, 
     app.base.overrides.set(Path::new(&root), &folder, &language, &field, value.as_deref())
 }
 
+// ---------------------------------------------------------------- the WSL2 sandbox
+
+/// Keeps the sandbox running while Lu is open (WSL stops an idle distro
+/// after a few seconds, which would end background jobs). Closed with Lu.
+static KEEP_ALIVE: Mutex<Option<(std::process::Child, lu_core::process_tree::ProcessTree)>> = Mutex::new(None);
+/// One sandbox operation at a time (create, repair, install, backup, delete).
+static SANDBOX_BUSY: Mutex<Option<String>> = Mutex::new(None);
+
+fn keep_alive(on: bool) {
+    if let Ok(mut k) = KEEP_ALIVE.lock() {
+        if on && k.is_none() {
+            let mut c = sandbox::wsl();
+            c.args(["-d", sandbox::DISTRO, "-u", sandbox::USER, "--cd", "/", "--exec", "sleep", "infinity"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            if let Ok(pair) = lu_core::process_tree::ProcessTree::spawn(c) {
+                *k = Some(pair);
+            }
+        } else if !on {
+            if let Some((_, tree)) = k.take() {
+                tree.kill();
+            }
+        }
+    }
+}
+
+/// Use a self-test: save it, and refuse commands when the sandbox is not
+/// isolated or the disk is too full (never running them on Windows).
+fn apply_test(base: &Base, t: &sandbox::SelfTest) {
+    let _ = base.sandbox.save_test(sandbox::DISTRO, t);
+    sandbox::route_distro(sandbox::DISTRO);
+    match sandbox::state_of(t) {
+        sandbox::State::Unsafe => sandbox::block_distro(sandbox::DISTRO, &format!("its isolation check failed ({})", t.checks.iter().filter(|c| !c.ok).map(|c| format!("{}: {}", c.name, c.detail)).collect::<Vec<_>>().join("; "))),
+        _ if t.free_mib.is_some_and(|m| m < sandbox::MIN_FREE_MIB) => sandbox::block_distro(sandbox::DISTRO, "its disk is almost full; back up and clean up first"),
+        _ => sandbox::unblock_distro(sandbox::DISTRO),
+    }
+}
+
+/// At start: if the sandbox exists, route into it, use its last test,
+/// end jobs left from before, refresh its tools, keep it running.
+fn sandbox_start(handle: AppHandle, base: &'static Base) {
+    if !cfg!(windows) || !sandbox::exists(sandbox::DISTRO) {
+        return;
+    }
+    sandbox::route_distro(sandbox::DISTRO);
+    if let Ok(Some((state, _, _))) = base.sandbox.last_test(sandbox::DISTRO) {
+        if state == "unsafe" {
+            sandbox::block_distro(sandbox::DISTRO, "its last isolation check failed; run Check again");
+        }
+    }
+    if let Ok(ended) = sandbox::reconcile(sandbox::DISTRO) {
+        if !ended.is_empty() {
+            let _ = base.instruction(&format!("The sandbox ended {} job(s) left from before; their effects are uncertain: {}", ended.len(), ended.join(", ")));
+        }
+    }
+    if let Ok(t) = sandbox::self_test(sandbox::DISTRO) {
+        apply_test(base, &t);
+    }
+    if let Ok(tools) = sandbox::registry(sandbox::DISTRO) {
+        let _ = base.sandbox.save_tools(sandbox::DISTRO, &tools);
+    }
+    keep_alive(true);
+    let _ = handle.emit("sandbox-changed", ());
+}
+
+/// Run a long sandbox operation in the background, one at a time, with
+/// progress events; the result is a "sandbox-done" event.
+fn sandbox_job(handle: AppHandle, what: &str, work: impl FnOnce(&dyn Fn(&str)) -> Result<String, String> + Send + 'static) -> R<()> {
+    {
+        let mut busy = SANDBOX_BUSY.lock().map_err(s)?;
+        if let Some(b) = busy.as_ref() {
+            return Err(format!("The sandbox is busy: {b}. Wait for it to finish."));
+        }
+        *busy = Some(what.to_owned());
+    }
+    let what = what.to_owned();
+    std::thread::spawn(move || {
+        let h = handle.clone();
+        let progress = move |t: &str| {
+            let _ = h.emit("sandbox-progress", json!({"text": t}));
+        };
+        let result = work(&progress);
+        if let Ok(mut b) = SANDBOX_BUSY.lock() {
+            *b = None;
+        }
+        let _ = handle.emit("sandbox-done", json!({"what": what, "ok": result.is_ok(), "text": match &result { Ok(t) => t.clone(), Err(e) => e.clone() }}));
+        let _ = handle.emit("sandbox-changed", ());
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn sandbox_status(app: State<App>) -> R<Value> {
+    let base = app.base;
+    let wsl = cfg!(windows) && sandbox::wsl_available();
+    let exists = wsl && sandbox::exists(sandbox::DISTRO);
+    let last = base.sandbox.last_test(sandbox::DISTRO).ok().flatten();
+    let image = base.data.join("sandbox").join("images").join(sandbox::IMAGE_FILE);
+    let projects: Vec<String> = if exists {
+        std::fs::read_dir(sandbox::host_path(sandbox::DISTRO, "/home/lu/projects")).map(|rd| rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let busy = SANDBOX_BUSY.lock().map_err(s)?.clone();
+    Ok(json!({
+        "wsl": wsl, "exists": exists, "distro": sandbox::DISTRO,
+        "state": if !wsl { "no-wsl".to_owned() } else if !exists { "missing".to_owned() } else { last.as_ref().map(|l| l.0.clone()).unwrap_or_else(|| "unknown".into()) },
+        "free_mib": last.as_ref().and_then(|l| l.1),
+        "checks": last.as_ref().map(|l| l.2.iter().map(|(n, ok, d)| json!({"name": n, "ok": ok, "detail": d})).collect::<Vec<_>>()).unwrap_or_default(),
+        "image_ready": image.exists(), "image_bytes": sandbox::IMAGE_BYTES, "image": sandbox::IMAGE_FILE, "image_url": sandbox::IMAGE_URL,
+        "projects": projects, "projects_path": sandbox::host_path(sandbox::DISTRO, "/home/lu/projects").to_string_lossy(),
+        "tools": base.sandbox.tools(sandbox::DISTRO).unwrap_or_default().iter().filter(|t| !t.version.is_empty()).map(|t| json!({"name": t.name, "version": t.version})).collect::<Vec<_>>(),
+        "blocked": sandbox::blocked(sandbox::DISTRO), "busy": busy,
+        "backups": base.data.join("sandbox").join("backups").to_string_lossy(),
+    }))
+}
+
+/// Create the sandbox (the user's click; the plan and the download were
+/// shown first). Downloads the image if it is not there yet.
+#[tauri::command]
+fn sandbox_create(handle: AppHandle, app: State<App>) -> R<()> {
+    let base = app.base;
+    base.instruction("Create the WSL2 sandbox lu-sandbox")?;
+    sandbox_job(handle, "creating the sandbox", move |progress| {
+        let images = base.data.join("sandbox").join("images");
+        let last = std::sync::atomic::AtomicU64::new(0);
+        let image = sandbox::image(&images, true, &|got, total| {
+            let pct = got * 100 / total.max(1);
+            if last.swap(pct, std::sync::atomic::Ordering::Relaxed) != pct {
+                progress(&format!("Downloading the Ubuntu image: {pct} %"));
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        let t = sandbox::create(sandbox::DISTRO, &base.data.join("sandbox").join("disk"), &image, progress).map_err(|e| e.to_string())?;
+        apply_test(base, &t);
+        if let Ok(tools) = sandbox::registry(sandbox::DISTRO) {
+            let _ = base.sandbox.save_tools(sandbox::DISTRO, &tools);
+        }
+        keep_alive(true);
+        Ok(if t.isolated() { "The sandbox is ready.".into() } else { "The sandbox was made, but its isolation check failed, so nothing will run in it. Try Repair.".into() })
+    })
+}
+
+#[tauri::command]
+fn sandbox_check(handle: AppHandle, app: State<App>) -> R<()> {
+    let base = app.base;
+    sandbox_job(handle, "checking the sandbox", move |_| {
+        let t = sandbox::self_test(sandbox::DISTRO).map_err(|e| e.to_string())?;
+        apply_test(base, &t);
+        if let Ok(tools) = sandbox::registry(sandbox::DISTRO) {
+            let _ = base.sandbox.save_tools(sandbox::DISTRO, &tools);
+        }
+        Ok(if t.ok() { "All checks passed.".into() } else { format!("Not passed: {}.", t.checks.iter().filter(|c| !c.ok).map(|c| c.name).collect::<Vec<_>>().join(", ")) })
+    })
+}
+
+/// Repair (IDE-03 5.5): restart, re-apply settings and scripts, check.
+#[tauri::command]
+fn sandbox_repair(handle: AppHandle, app: State<App>) -> R<()> {
+    let base = app.base;
+    base.instruction("Repair the sandbox")?;
+    sandbox_job(handle, "repairing the sandbox", move |progress| {
+        keep_alive(false);
+        progress("Restarting it…");
+        let _ = sandbox::terminate(sandbox::DISTRO);
+        progress("Applying its settings and Lu's scripts again…");
+        sandbox::reapply(sandbox::DISTRO).map_err(|e| e.to_string())?;
+        progress("Checking it…");
+        let t = sandbox::self_test(sandbox::DISTRO).map_err(|e| e.to_string())?;
+        apply_test(base, &t);
+        keep_alive(true);
+        Ok(if t.ok() { "Repaired: all checks pass.".into() } else { "Still not right after repair. A backup and a fresh sandbox may be needed.".into() })
+    })
+}
+
+/// Install a language's tools in the sandbox (the user's click).
+#[tauri::command]
+fn sandbox_install(handle: AppHandle, app: State<App>, language: String) -> R<()> {
+    let base = app.base;
+    base.instruction(&format!("Install the {language} tools in the sandbox"))?;
+    sandbox_job(handle, "installing tools", move |progress| {
+        progress(&format!("Installing the {language} tools from their official sources…"));
+        let out = sandbox::install_toolchain(sandbox::DISTRO, &language).map_err(|e| format!("The {language} tools could not be installed: {e}"))?;
+        if let Ok(tools) = sandbox::registry(sandbox::DISTRO) {
+            let _ = base.sandbox.save_tools(sandbox::DISTRO, &tools);
+        }
+        let _ = out;
+        Ok(format!("The {language} tools are installed."))
+    })
+}
+
+/// A new project folder in the sandbox, which becomes the work folder.
+#[tauri::command]
+fn sandbox_new_project(app: State<App>, name: String) -> R<String> {
+    let name = name.trim();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) || name.starts_with('.') {
+        return Err("Use letters, digits, - _ or . for the project name.".into());
+    }
+    app.base.instruction(&format!("Make the sandbox project {name} and work in it"))?;
+    sandbox::script(sandbox::DISTRO, sandbox::USER, &format!("mkdir -p /home/lu/projects/{name}"), Duration::from_secs(60)).map_err(s)?;
+    let p = sandbox::host_path(sandbox::DISTRO, &format!("/home/lu/projects/{name}"));
+    app.base.catalog.set_setting("workspace", &p.to_string_lossy())?;
+    Ok(p.to_string_lossy().into_owned())
+}
+
+/// Work in a sandbox project (or any folder in it).
+#[tauri::command]
+fn sandbox_use(app: State<App>, name: String) -> R<String> {
+    let p = sandbox::host_path(sandbox::DISTRO, &format!("/home/lu/projects/{}", name.trim_matches(['/', '\\'])));
+    if !p.is_dir() {
+        return Err("That project is not in the sandbox.".into());
+    }
+    app.base.instruction(&format!("Work in the sandbox project {name}"))?;
+    app.base.catalog.set_setting("workspace", &p.to_string_lossy())?;
+    Ok(p.to_string_lossy().into_owned())
+}
+
+/// Open a sandbox folder in Explorer: projects, inbox, outbox, or a project.
+#[tauri::command]
+fn sandbox_open(which: String) -> R<()> {
+    let linux = match which.as_str() {
+        "projects" => "/home/lu/projects".to_owned(),
+        "inbox" => "/home/lu/inbox".to_owned(),
+        "outbox" => "/home/lu/outbox".to_owned(),
+        other => format!("/home/lu/projects/{}", other.trim_matches(['/', '\\'])),
+    };
+    let p = sandbox::host_path(sandbox::DISTRO, &linux);
+    std::process::Command::new("explorer.exe").arg(&p).spawn().map_err(s)?;
+    Ok(())
+}
+
+/// Back up the whole sandbox to Lu's data folder (keeps the last 3).
+#[tauri::command]
+fn sandbox_backup(handle: AppHandle, app: State<App>) -> R<()> {
+    let base = app.base;
+    sandbox_job(handle, "backing up the sandbox", move |progress| {
+        progress("Exporting the sandbox (this can take a few minutes)…");
+        let f = sandbox::backup(sandbox::DISTRO, &base.data.join("sandbox").join("backups"), 3).map_err(|e| e.to_string())?;
+        keep_alive(false);
+        keep_alive(true);
+        Ok(format!("Backed up to {}", f.display()))
+    })
+}
+
+/// Delete the sandbox and every project in it (the user confirmed in the
+/// window; a backup first unless they declined).
+#[tauri::command]
+fn sandbox_delete(handle: AppHandle, app: State<App>, backup_first: bool) -> R<()> {
+    let base = app.base;
+    base.instruction(&format!("Delete the sandbox and its projects{}", if backup_first { ", after a backup" } else { " without a backup" }))?;
+    sandbox_job(handle, "deleting the sandbox", move |progress| {
+        if backup_first {
+            progress("Backing up first…");
+            sandbox::backup(sandbox::DISTRO, &base.data.join("sandbox").join("backups"), 3).map_err(|e| format!("The backup failed, so nothing was deleted: {e}"))?;
+        }
+        keep_alive(false);
+        progress("Deleting the sandbox…");
+        let _ = sandbox::terminate(sandbox::DISTRO);
+        sandbox::unregister(sandbox::DISTRO).map_err(|e| e.to_string())?;
+        sandbox::unroute_distro(sandbox::DISTRO);
+        let _ = base.sandbox.forget(sandbox::DISTRO);
+        // The work folder leaves the sandbox.
+        if sandbox::route_for(&base.workspace()).is_some() || base.catalog.setting("workspace").is_some_and(|w| w.to_lowercase().contains("wsl")) {
+            let _ = base.catalog.set_setting("workspace", &base.data.join("workspace").to_string_lossy());
+        }
+        Ok(if backup_first { "The sandbox is deleted; the backup is in Lu's data folder.".into() } else { "The sandbox is deleted.".into() })
+    })
+}
+
 // ---------------------------------------------------------------- checkpoints and automatic restore
 
 /// A project Lu manages: the folder holds a project it recognizes.
@@ -1357,6 +1642,15 @@ fn turn_end(app: &AppHandle, base: &Base, chat: &str, root: &Path, batch_seq: i6
         }
     }
     let _ = app.emit("checkpoints-changed", json!({"root": root.to_string_lossy()}));
+    // Owner answer IDE-03 Q3: a lightweight copy of the sandbox's projects
+    // on the Windows side after each turn that changed one.
+    if sandbox::route_for(root).is_some() {
+        let dir = base.data.join("sandbox").join("copies");
+        let ignore = ignore.clone();
+        std::thread::spawn(move || {
+            let _ = sandbox::copy_projects(sandbox::DISTRO, &dir, 3, &ignore);
+        });
+    }
     // Automatic restore: never mid-turn (this is the turn's end), never
     // when the user stopped it, never with automation off, never without a
     // known-good state, never twice without a pass or a user message in
@@ -1561,6 +1855,17 @@ fn capture_env_for(base: &Base, cwd: &Path, timeout_s: u64, call_id: &str) -> Ve
     if !automation_on(base, &root) || !is_managed(base, &root) {
         return Vec::new();
     }
+    if let Some((distro, linux_root)) = sandbox::route_for(&root) {
+        // Inside the sandbox: Linux paths; Lu reads the job folder through
+        // the share.
+        if crash::install_capture(&sandbox::host_path(&distro, "/home/lu/.lu-ide/capture")).is_err() {
+            return Vec::new();
+        }
+        let job = format!("/home/lu/.lu-ide/jobs/{}", sandbox::job_id(call_id));
+        let mut env = crash::capture_env(Path::new(&job), Path::new("/home/lu/.lu-ide/capture"), Path::new(&linux_root), timeout_s, true);
+        env.push(("LU_IDE_JOB_DIR_HOST".into(), sandbox::host_path(&distro, &job).to_string_lossy().into_owned()));
+        return env;
+    }
     let Ok(capture) = crash::install_capture(&base.data.join("capture")) else { return Vec::new() };
     let jobs = base.data.join("jobs");
     let safe: String = call_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
@@ -1569,7 +1874,7 @@ fn capture_env_for(base: &Base, cwd: &Path, timeout_s: u64, call_id: &str) -> Ve
         return Vec::new();
     }
     prune_jobs(&jobs);
-    crash::capture_env(&job, &capture, &root, timeout_s)
+    crash::capture_env(&job, &capture, &root, timeout_s, false)
 }
 
 /// Keep the newest 300 job folders.
@@ -1880,13 +2185,15 @@ fn main() {
             thread::spawn(move || model_thread(handle, base, thread_status, rx));
             let setup_handle = app.handle().clone();
             thread::spawn(move || setup_bundled(setup_handle, base));
+            let sandbox_handle = app.handle().clone();
+            thread::spawn(move || sandbox_start(sandbox_handle, base));
             webview_data(WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))).title("Lu").inner_size(1180.0, 760.0).min_inner_size(720.0, 480.0).build()?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             library, new_chat, rename_chat, delete_chat, new_folder, rename_folder, delete_folder, move_chat, search_chats, chat_messages, trash, restore_chat, erase_chat, send_message, chat_live, stop_chat, answer_approval,
             model_status, load_model, unload_model, models, save_model_settings, rename_model, remove_model, delete_model, import_model, scan_models,
-            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, project_profile, project_set, project_checkpoints, checkpoint_restore, checkpoint_diff, checkpoint_pin, checkpoint_save, problems, set_automation, run_tests, stop_tests, investigate, crash_summary, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
+            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, project_profile, project_set, project_checkpoints, checkpoint_restore, checkpoint_diff, checkpoint_pin, checkpoint_save, problems, set_automation, run_tests, stop_tests, investigate, crash_summary, sandbox_status, sandbox_create, sandbox_check, sandbox_repair, sandbox_install, sandbox_new_project, sandbox_use, sandbox_open, sandbox_backup, sandbox_delete, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
         ])
         .run(tauri::generate_context!())
         .expect("Lu failed to start");

@@ -36,7 +36,7 @@ fn run(d: &Path, program: &str, args: &[&str], timeout_s: u64) -> (String, Optio
     fs::create_dir_all(&job).unwrap();
     let project = d.join("project");
     let started = SystemTime::now();
-    let out = Command::new(program).args(args).current_dir(&project).envs(capture_env(&job, &capture, &project, timeout_s)).output().unwrap();
+    let out = Command::new(program).args(args).current_dir(&project).envs(capture_env(&job, &capture, &project, timeout_s, false)).output().unwrap();
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     (text, out.status.code(), job, started)
 }
@@ -79,7 +79,7 @@ fn python_chains_threads_hostile_values_and_existing_startup_files() {
     let capture = install_capture(&d.join("capture")).unwrap();
     let job = d.join("job");
     let project = d.join("project");
-    let mut env = capture_env(&job, &capture, &project, 60);
+    let mut env = capture_env(&job, &capture, &project, 60, false);
     // Put the project's site folder after Lu's on PYTHONPATH.
     let sep = if cfg!(windows) { ";" } else { ":" };
     for (k, v) in env.iter_mut() {
@@ -129,7 +129,7 @@ fn python_hang_is_dumped_before_the_time_limit() {
     let capture = install_capture(&d.join("capture")).unwrap();
     let job = d.join("job");
     let project = d.join("project");
-    let mut env = capture_env(&job, &capture, &project, 60);
+    let mut env = capture_env(&job, &capture, &project, 60, false);
     env.retain(|(k, _)| k != "LU_IDE_DUMP_AFTER");
     env.push(("LU_IDE_DUMP_AFTER".into(), "1".into()));
     let started = SystemTime::now();
@@ -224,9 +224,19 @@ fn a_crash_record_that_gives_orders_is_only_data_and_clean_runs_have_none() {
 }
 
 #[test]
+fn inside_the_sandbox_the_capture_environment_uses_linux_paths() {
+    let env = capture_env(Path::new("/home/lu/.lu-ide/jobs/c-1"), Path::new("/home/lu/.lu-ide/capture"), Path::new("/home/lu/projects/shop"), 300, true);
+    let get = |k: &str| env.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone()).unwrap();
+    assert_eq!(get("PYTHONPATH"), "/home/lu/.lu-ide/capture", "none of this PC's own PYTHONPATH");
+    assert_eq!(get("JAVA_TOOL_OPTIONS"), "-XX:ErrorFile=/home/lu/.lu-ide/jobs/c-1/crash/hs_err_pid%p.log");
+    assert_eq!(get("LU_IDE_PROJECT"), "/home/lu/projects/shop");
+    assert_eq!(get("RUST_BACKTRACE"), "1");
+}
+
+#[test]
 fn the_capture_environment_keeps_what_the_project_set() {
     let d = base("env");
-    let env = capture_env(&d.join("job"), &d.join("cap"), &d.join("project"), 300);
+    let env = capture_env(&d.join("job"), &d.join("cap"), &d.join("project"), 300, false);
     let get = |k: &str| env.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
     assert!(get("PYTHONPATH").unwrap().starts_with(&d.join("cap").display().to_string()));
     assert!(get("JAVA_TOOL_OPTIONS").unwrap().contains("-XX:ErrorFile="));

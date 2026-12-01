@@ -416,3 +416,5 @@ table.grid tr:hover td { background: var(--panel-2); }
 .code-line.d-del { background: rgba(192, 71, 58, .12); }
 .code-roots { display: flex; gap: 6px; align-items: center; }
 .code-roots select { flex: 1; min-width: 0; }
+.code-sandbox { flex: none; border-top: 1px solid var(--seam); display: flex; flex-direction: column; max-height: 55%; }
+.code-sandbox-body { padding: 0 12px 10px; overflow-y: auto; }

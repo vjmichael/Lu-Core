@@ -182,18 +182,36 @@ fn lossy(bytes: &[u8]) -> String {
 }
 
 /// Start the command in an owned tree and wait for it on this thread.
+#[allow(clippy::too_many_arguments)]
 fn spawn_and_wait(
     command: &str,
     cwd: &Path,
     env: &[(String, String)],
+    job: &str,
     timeout: Duration,
     cancel: &CancelToken,
     output_path: PathBuf,
     on_spawn: impl FnOnce(u32),
 ) -> Result<Outcome, RunError> {
-    let mut cmd = shell(command);
-    cmd.envs(env.iter().map(|(k, v)| (k, v)));
-    cmd.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // A folder inside the sandbox runs there, through the launcher, as the
+    // unprivileged user (IDE-03 section 7); anything else runs here.
+    let route = crate::sandbox::route_for(cwd);
+    let job = crate::sandbox::job_id(job);
+    if let Some((distro, _)) = &route {
+        if let Some(why) = crate::sandbox::blocked(distro) {
+            return Err(RunError::Io(format!("the sandbox refuses commands: {why}")));
+        }
+    }
+    let mut cmd = match &route {
+        Some((distro, linux_cwd)) => crate::sandbox::launch_command(distro, &job, linux_cwd, env, command),
+        None => {
+            let mut c = shell(command);
+            c.envs(env.iter().map(|(k, v)| (k, v)));
+            c.current_dir(cwd);
+            c
+        }
+    };
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(dir) = output_path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -239,6 +257,11 @@ fn spawn_and_wait(
             cancelled = true;
         }
         if timed_out || cancelled {
+            // Inside the sandbox, Windows cannot see the processes: end
+            // the job's whole group there first.
+            if let Some((distro, _)) = &route {
+                let _ = crate::sandbox::kill_job(distro, &job);
+            }
             tree.kill();
             break child.wait().ok();
         }
@@ -246,6 +269,9 @@ fn spawn_and_wait(
     };
     // The main process ended: end anything it left running, which also
     // closes the pipes so the readers finish.
+    if let (Some((distro, _)), false) = (&route, timed_out || cancelled) {
+        let _ = crate::sandbox::kill_job(distro, &job);
+    }
     tree.kill();
     drop(tree);
     for reader in readers {
@@ -457,6 +483,7 @@ impl<'a> CommandRunner<'a> {
             &request.command,
             &request.cwd,
             &request.env,
+            &request.call_id,
             request.timeout,
             cancel,
             self.output_path(&request.call_id),
@@ -472,16 +499,17 @@ impl<'a> CommandRunner<'a> {
         let cancel = CancelToken::default();
         let (pid_tx, pid_rx) = std::sync::mpsc::channel();
         let handle = {
-            let (command, cwd, env, timeout, token, out) = (
+            let (command, cwd, env, job, timeout, token, out) = (
                 request.command.clone(),
                 request.cwd.clone(),
                 request.env.clone(),
+                request.call_id.clone(),
                 request.timeout,
                 cancel.clone(),
                 self.output_path(&request.call_id),
             );
             thread::spawn(move || {
-                spawn_and_wait(&command, &cwd, &env, timeout, &token, out, |pid| {
+                spawn_and_wait(&command, &cwd, &env, &job, timeout, &token, out, |pid| {
                     let _ = pid_tx.send(pid);
                 })
             })

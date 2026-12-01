@@ -47,31 +47,36 @@ pub fn install_capture(dir: &Path) -> std::io::Result<PathBuf> {
 /// The environment Lu adds to a command in a managed project (IDE-07
 /// section 4). Existing values are kept: Lu's capture folder goes first on
 /// `PYTHONPATH`, and Lu's JVM option is added to `JAVA_TOOL_OPTIONS`.
-pub fn capture_env(job_dir: &Path, capture_dir: &Path, project: &Path, timeout_s: u64) -> Vec<(String, String)> {
-    let sep = if cfg!(windows) { ";" } else { ":" };
-    let pythonpath = match std::env::var("PYTHONPATH") {
-        Ok(p) if !p.is_empty() => format!("{}{sep}{p}", capture_dir.display()),
-        _ => capture_dir.display().to_string(),
+/// `linux`: the command runs inside the sandbox (Linux paths, and none of
+/// this PC's own variables apply there).
+pub fn capture_env(job_dir: &Path, capture_dir: &Path, project: &Path, timeout_s: u64, linux: bool) -> Vec<(String, String)> {
+    let host = |k: &str| if linux { None } else { std::env::var(k).ok().filter(|v| !v.is_empty()) };
+    let sep = if cfg!(windows) && !linux { ";" } else { ":" };
+    let show = |p: &Path| if linux { p.to_string_lossy().replace('\\', "/") } else { p.display().to_string() };
+    let pythonpath = match host("PYTHONPATH") {
+        Some(p) => format!("{}{sep}{p}", show(capture_dir)),
+        None => show(capture_dir),
     };
-    let plugins = match std::env::var("PYTEST_PLUGINS") {
-        Ok(p) if !p.is_empty() => format!("{p},lu_pytest_capture"),
-        _ => "lu_pytest_capture".into(),
+    let plugins = match host("PYTEST_PLUGINS") {
+        Some(p) => format!("{p},lu_pytest_capture"),
+        None => "lu_pytest_capture".into(),
     };
-    let hs_err = job_dir.join("crash").join("hs_err_pid%p.log");
-    let java = match std::env::var("JAVA_TOOL_OPTIONS") {
-        Ok(j) if !j.is_empty() => format!("{j} -XX:ErrorFile={}", hs_err.display()),
-        _ => format!("-XX:ErrorFile={}", hs_err.display()),
+    let hs_err = format!("{}/crash/hs_err_pid%p.log", show(job_dir).trim_end_matches('/'));
+    let hs_err = if linux { hs_err } else { job_dir.join("crash").join("hs_err_pid%p.log").display().to_string() };
+    let java = match host("JAVA_TOOL_OPTIONS") {
+        Some(j) => format!("{j} -XX:ErrorFile={hs_err}"),
+        None => format!("-XX:ErrorFile={hs_err}"),
     };
     let mut env = vec![
-        ("LU_IDE_JOB_DIR".into(), job_dir.display().to_string()),
-        ("LU_IDE_PROJECT".into(), project.display().to_string()),
+        ("LU_IDE_JOB_DIR".into(), show(job_dir)),
+        ("LU_IDE_PROJECT".into(), show(project)),
         ("PYTHONFAULTHANDLER".into(), "1".into()),
         ("PYTHONPATH".into(), pythonpath),
         ("PYTEST_PLUGINS".into(), plugins),
         ("JAVA_TOOL_OPTIONS".into(), java),
     ];
     // Rust: a backtrace for panics, unless the user asked for something else.
-    if std::env::var_os("RUST_BACKTRACE").is_none() {
+    if linux || std::env::var_os("RUST_BACKTRACE").is_none() {
         env.push(("RUST_BACKTRACE".into(), "1".into()));
     }
     if timeout_s > DUMP_BEFORE_LIMIT_S * 2 {
@@ -150,6 +155,14 @@ pub struct CrashRecord {
 }
 
 fn rel(root: &Path, file: &str) -> (String, bool) {
+    // A project in the sandbox: its programs print Linux paths.
+    if let Some(linux_root) = crate::sandbox::linux_path(root) {
+        let lr = linux_root.trim_end_matches('/');
+        if let Some(inside) = file.strip_prefix(&format!("{lr}/")) {
+            let ext = inside.starts_with(".venv/") || inside.starts_with("target/") || inside.contains("site-packages/");
+            return (inside.to_owned(), !ext);
+        }
+    }
     let f = file.replace('\\', "/");
     let r = root.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_lowercase();
     let low = f.to_lowercase();

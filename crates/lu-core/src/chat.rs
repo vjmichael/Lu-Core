@@ -653,7 +653,9 @@ impl<'a> ChatLoop<'a> {
                 let cwd = s("cwd").map(|p| self.resolve(&p)).unwrap_or_else(|| self.config.workspace.clone());
                 let timeout = a.get("timeout_seconds").and_then(Value::as_u64).map(Duration::from_secs).unwrap_or(self.config.command_timeout);
                 let env = self.run_env.map(|h| h(&cwd, timeout.as_secs(), &c.call_id)).unwrap_or_default();
-                let job_dir = env.iter().find(|(k, _)| k == "LU_IDE_JOB_DIR").map(|(_, v)| PathBuf::from(v));
+                // Inside the sandbox the job folder has a Linux path; Lu
+                // reads it through the Windows-side path.
+                let job_dir = env.iter().find(|(k, _)| k == "LU_IDE_JOB_DIR_HOST").or_else(|| env.iter().find(|(k, _)| k == "LU_IDE_JOB_DIR")).map(|(_, v)| PathBuf::from(v));
                 let req = RunRequest { call_id: c.call_id.clone(), turn_id: c.turn_id.clone(), command, cwd, timeout, snapshot: true, env };
                 let r = self.runner.run(&req, &self.cancel).map_err(run_failure)?;
                 let mut out = match (r.exit_code, r.timed_out, r.cancelled) {

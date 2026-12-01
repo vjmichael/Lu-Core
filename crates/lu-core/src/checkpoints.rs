@@ -670,7 +670,7 @@ fn base_git(dir: &Path) -> Command {
         .env("GIT_AUTHOR_EMAIL", "lu@localhost")
         .env("GIT_COMMITTER_NAME", "Lu")
         .env("GIT_COMMITTER_EMAIL", "lu@localhost");
-    cmd.args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "-c", "core.eol=lf", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.longpaths=true", "-c", "core.quotePath=false", "-c", "gc.auto=0", "-c", "commit.gpgSign=false", "-c", "core.bare=false"]);
+    cmd.args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "-c", "core.eol=lf", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.longpaths=true", "-c", "core.quotePath=false", "-c", "gc.auto=0", "-c", "commit.gpgSign=false", "-c", "core.bare=false", "-c", "safe.directory=*"]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

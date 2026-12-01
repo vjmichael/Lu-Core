@@ -829,6 +829,12 @@ fn place_in(root: &Path, file: &str) -> (String, bool) {
     if file.is_empty() {
         return (String::new(), false);
     }
+    // A project in the sandbox: tools print Linux paths.
+    if let Some(linux_root) = crate::sandbox::linux_path(root) {
+        if let Some(inside) = file.strip_prefix(&format!("{}/", linux_root.trim_end_matches('/'))) {
+            return (inside.to_owned(), false);
+        }
+    }
     let norm = |s: &str| s.replace('\\', "/").trim_start_matches("./").trim_start_matches("//?/").to_owned();
     let f = norm(file);
     let r = norm(&root.to_string_lossy());

@@ -1,4 +1,4 @@
-import { call, on, el, $, toast, confirmBox, promptBox, applyTheme } from "./common.js";
+import { call, on, el, $, toast, confirmBox, promptBox, choiceBox, applyTheme } from "./common.js";
 import { highlighter } from "./vendor/shiki/shiki.js";
 
 // Lu IDE phase 1. Read only: Lu writes the code, you watch and point.
@@ -233,6 +233,90 @@ function drawOutline() {
     } }, el("span", { class: "k", text: s.kind }), el("span", { text: s.name })));
   }
 }
+
+// ---------------------------------------------------------------- the WSL2 sandbox
+
+// Lu IDE phase 6: where AI-written code is built and run, away from
+// Windows. Projects live inside it; this panel creates, checks, repairs,
+// backs up and deletes it.
+let sandboxOpen = false;
+let sandboxNote = "";
+const sandboxWords = { ready: "Ready", degraded: "Ready, with a warning", unsafe: "Not isolated: nothing runs in it", missing: "Not created yet", "no-wsl": "WSL is not installed", unknown: "Not checked yet" };
+async function drawSandbox() {
+  const box = $("#sandbox");
+  let st;
+  try { st = await call("sandbox_status"); } catch (e) { box.textContent = ""; return; }
+  box.textContent = "";
+  const head = el("div", { class: "code-problems-head", onclick: () => { sandboxOpen = !sandboxOpen; drawSandbox(); } },
+    el("b", { text: "Sandbox" }), el("span", { class: "faint", text: st.busy ? `Busy: ${st.busy}` : sandboxWords[st.state] || st.state }), el("span", { class: "faint", style: "margin-left:auto", text: sandboxOpen ? "▾" : "▸" }));
+  box.append(head);
+  if (!sandboxOpen) return;
+  const body = el("div", { class: "code-sandbox-body scroll" });
+  box.append(body);
+  if (sandboxNote) body.append(el("div", { class: "faint", style: "font-size:12px;margin-bottom:6px", text: sandboxNote }));
+  const btn = (label, title, run, primary) => el("button", { class: "btn " + (primary ? "primary" : "ghost") + " code-cp-one", title, onclick: run }, label);
+  const busy = !!st.busy;
+  if (st.state === "no-wsl") {
+    body.append(el("div", { class: "muted", text: "Install WSL from an administrator terminal with: wsl --install --no-distribution, restart, then come back here." }));
+    return;
+  }
+  if (st.state === "missing") {
+    body.append(el("div", { class: "muted", style: "font-size:12.5px;margin-bottom:8px", text: "A separate Linux (Ubuntu 26.04 LTS) just for Lu's code work. Your own WSL distros are not touched." }));
+    body.append(btn("Create sandbox…", "Make lu-sandbox", async () => {
+      const dl = st.image_ready ? "The Ubuntu image is already downloaded and checked." : `Lu downloads ${st.image} (${Math.round(st.image_bytes / 1e6)} MB) from releases.ubuntu.com and checks it against Canonical's SHA-256.`;
+      const ok = await confirmBox("Create the sandbox?", `${dl} Lu then makes the WSL distro “lu-sandbox” in its own data folder: Windows drives are not visible inside, Windows programs cannot start, and code runs as the user “lu” without admin rights. It has internet access (for installing tools). WSL2 stops accidents; it is not a wall against deliberately hostile code. Your other distros and WSL settings are not changed.`, "Create", false);
+      if (!ok) return;
+      try { await call("sandbox_create"); } catch (e) { toast(String(e), 7000); }
+      drawSandbox();
+    }, true));
+    return;
+  }
+  // Exists.
+  if (st.blocked) body.append(el("div", { class: "notice", style: "font-size:12.5px;margin-bottom:6px", text: `Commands are refused: ${st.blocked}.` }));
+  if (st.free_mib != null) body.append(el("div", { class: "faint", style: "font-size:12px", text: `${Math.round(st.free_mib / 1024)} GB free inside` }));
+  if (st.checks.length) {
+    const d = el("details", { style: "font-size:12px;margin:4px 0" }, el("summary", { text: "Checks" }));
+    for (const c of st.checks) d.append(el("div", { class: c.ok ? "faint" : "", text: `${c.ok ? "✓" : "✗"} ${c.name}: ${c.detail}` }));
+    body.append(d);
+  }
+  body.append(el("div", { class: "faint", style: "font-size:11.5px;margin:4px 0 8px", text: "Projects here are the only copy unless you also keep them on GitHub. Lu keeps a copy of them on Windows after each answer, and backs up before anything destructive." }));
+  // Projects.
+  const plist = el("div", { style: "margin-bottom:6px" });
+  for (const name of st.projects) {
+    plist.append(el("div", { class: "code-cp-f" },
+      el("span", { class: "code-cp-name", text: name, title: "Work in this project", onclick: async () => { try { const p = await call("sandbox_use", { name }); toast(`Lu now works in ${name}, inside the sandbox.`); showRoot(p); } catch (e) { toast(String(e)); } } }),
+      el("button", { class: "btn ghost code-cp-one", title: "Open in Explorer", onclick: () => call("sandbox_open", { which: name }).catch((e) => toast(String(e))) }, "Open")));
+  }
+  body.append(plist);
+  body.append(el("div", { style: "display:flex;gap:4px;flex-wrap:wrap" },
+    btn("New project…", "A new folder in the sandbox, used as Lu's work folder", async () => {
+      const name = await promptBox("New project in the sandbox", "", "for example: shop", "Create");
+      if (!name) return;
+      try { const p = await call("sandbox_new_project", { name }); toast(`Lu now works in ${name}, inside the sandbox.`); showRoot(p); drawSandbox(); } catch (e) { toast(String(e), 6000); }
+    }, true),
+    btn("Inbox", "Files you put here can be used inside the sandbox", () => call("sandbox_open", { which: "inbox" }).catch((e) => toast(String(e)))),
+    btn("Outbox", "Files Lu leaves here are for you", () => call("sandbox_open", { which: "outbox" }).catch((e) => toast(String(e)))),
+    btn("Install tools…", "Compilers and package managers from official sources", async () => {
+      const language = await choiceBox("Install tools in the sandbox", "From the Ubuntu archive, and uv or rustup from their official installers. This can take a few minutes.", ["Python", "Rust", "C and C++", "Java", "JavaScript and TypeScript"].map((l) => ({ label: l, value: l })));
+      if (!language) return;
+      try { await call("sandbox_install", { language }); } catch (e) { toast(String(e), 6000); }
+      drawSandbox();
+    }),
+    btn("Check", "Run the sandbox's self-test", () => call("sandbox_check").then(drawSandbox).catch((e) => toast(String(e)))),
+    btn("Repair", "Restart, apply its settings again, check", () => call("sandbox_repair").then(drawSandbox).catch((e) => toast(String(e)))),
+    btn("Back up", "Export the whole sandbox to Lu's data folder", () => call("sandbox_backup").then(drawSandbox).catch((e) => toast(String(e)))),
+    btn("Delete…", "Remove the sandbox and every project in it", async () => {
+      const choice = await choiceBox("Delete the sandbox?", "This removes lu-sandbox and every project inside it. It cannot be undone, except from a backup.", [{ label: "Back up, then delete", value: "backup", primary: true }, { label: "Delete without a backup", value: "now" }]);
+      if (!choice) return;
+      try { await call("sandbox_delete", { backup_first: choice === "backup" }); } catch (e) { toast(String(e), 6000); }
+      drawSandbox();
+    })));
+  if (st.tools.length) body.append(el("div", { class: "faint", style: "font-size:11.5px;margin-top:6px", text: "Tools: " + st.tools.map((t) => t.name).join(", ") }));
+  if (busy) for (const b of body.querySelectorAll("button")) b.disabled = true;
+}
+on("sandbox-progress", (ev) => { sandboxNote = ev.text; sandboxOpen = true; drawSandbox(); });
+on("sandbox-done", (ev) => { sandboxNote = ""; toast(ev.text, 8000); drawSandbox(); refreshTree(); drawProject(); });
+on("sandbox-changed", () => drawSandbox());
 
 // ---------------------------------------------------------------- problems
 
@@ -506,6 +590,7 @@ window.addEventListener("storage", (e) => { if (e.key === "lu-theme") applyTheme
 
 showRoot(undefined);
 setChat(state.chat);
+drawSandbox();
 // Ask the main window which conversation is open (it answers with code-chat).
 if (!state.chat) T.event.emit("code-ask", null).catch(() => {});
 $("#refresh").addEventListener("click", () => { refreshTree(); drawProject(); drawTimeline(); });
