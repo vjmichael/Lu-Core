@@ -623,7 +623,10 @@ $("#open-models").addEventListener("click", () => call("open_window", { kind: "m
 $("#open-manager").addEventListener("click", () => call("open_window", { kind: "manager" }));
 $("#open-code").addEventListener("click", () => call("open_window", { kind: "code", tab: state.current || null }).then(tellCode).catch((e) => toast(String(e))));
 // The code window follows the conversation open here.
-function tellCode() { if (state.current) window.__TAURI__?.event?.emit("code-chat", state.current)?.catch?.(() => {}); }
+function tellCode() {
+  call("set_open_chat", { id: state.current || null }).catch(() => {});
+  if (state.current) window.__TAURI__?.event?.emit("code-chat", state.current)?.catch?.(() => {});
+}
 on("code-ask", tellCode);
 // Code pointed at in the code view goes with the next message.
 on("pointer-added", (ev) => {

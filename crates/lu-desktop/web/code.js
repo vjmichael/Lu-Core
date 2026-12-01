@@ -323,11 +323,16 @@ on("sandbox-changed", () => drawSandbox());
 // What the last builds and test runs found, errors first. Click one to see
 // the code. Stale: the file changed since; a new run will check it again.
 let problemsOpen = true;
+let problemsDraw = 0;
 async function drawProblems() {
+  // Redraws can overlap (a file changed while the project reloads): only
+  // the newest one draws, so the list never shows twice.
+  const mine = ++problemsDraw;
   const box = $("#problems");
-  box.textContent = "";
   let r;
   try { r = await call("problems", { dir: state.dir || null }); } catch { return; }
+  if (mine !== problemsDraw) return;
+  box.textContent = "";
   const list = r.problems;
   const errors = list.filter((p) => p.severity === "error").length;
   const warnings = list.filter((p) => p.severity === "warning").length;
@@ -365,18 +370,21 @@ on("test-run", (ev) => {
   if (ev.state === "running") runs.set(key, ev.id);
   else {
     runs.delete(key);
-    toast(`Tests ${ev.state === "pass" ? "passed" : ev.state === "fail" ? "failed" : ev.state}. ${ev.state === "error" ? ev.summary : "The result is in the conversation."}`, 6000);
+    toast(`The run ${ev.state === "pass" ? "finished without errors" : ev.state === "fail" ? "failed" : ev.state === "timeout" ? "ran out of time" : ev.state === "cancelled" ? "was stopped" : "could not start"}. ${ev.state === "error" ? ev.summary : "The result is in the conversation."}`, 6000);
   }
   drawProject();
 });
 
 // What Lu detected in the folder on the left: the model gets the same, in
 // short, with every message. Your own commands win.
+let projectDraw = 0;
 async function drawProject() {
+  const mine = ++projectDraw;
   const box = $("#project");
-  box.textContent = "";
   let p;
-  try { p = await call("project_profile", { dir: state.dir || null }); } catch (e) { box.append(el("div", { class: "faint", text: String(e) })); return; }
+  try { p = await call("project_profile", { dir: state.dir || null }); } catch (e) { if (mine === projectDraw) { box.textContent = ""; box.append(el("div", { class: "faint", text: String(e) })); } return; }
+  if (mine !== projectDraw) return;
+  box.textContent = "";
   const head = el("div", { class: "code-time-head" }, el("b", { text: "Project" }), el("span", { class: "faint", title: p.root, text: p.root }));
   const auto = await call("problems", { dir: p.root }).then((r) => r.automation).catch(() => true);
   head.append(el("div", { style: "display:flex;gap:6px;margin-top:4px;flex-wrap:wrap" },
@@ -414,12 +422,14 @@ async function drawProject() {
           } }, "Change")), cmd));
       }
     }
-    if (c.test && !c.flags.includes("unsupported language")) {
+    // Run code: the project's run command, or its tests when it has none.
+    const runCmd = c.run || c.test;
+    if (runCmd && !c.flags.includes("unsupported language")) {
       const run = runs.get(`${p.root}|${c.folder}`);
       card.append(el("div", { style: "display:flex;gap:6px;align-items:center;margin-top:6px" },
-        run ? el("button", { class: "btn", onclick: () => call("stop_tests", { id: run }).catch((e) => toast(String(e))) }, "Stop") : el("button", { class: "btn primary", title: `Run ${c.test} on this PC`, onclick: async () => {
+        run ? el("button", { class: "btn", onclick: () => call("stop_tests", { id: run }).catch((e) => toast(String(e))) }, "Stop") : el("button", { class: "btn primary", title: `Runs: ${runCmd}${c.run ? "" : " (the tests: this project has no run command; set one with Change)"}`, onclick: async () => {
           try { const id = await call("run_tests", { chat: state.chat, root: p.root, folder: c.folder, language: c.language }); runs.set(`${p.root}|${c.folder}`, id); drawProject(); } catch (e) { toast(String(e), 6000); }
-        } }, "Run tests"),
+        } }, "Run code"),
         run ? el("span", { class: "faint", text: "Running…" }) : null));
     }
     const warn = { "toolchain missing": `${c.needs} is not installed on this PC`, ambiguous: `also found: ${c.alternatives.join(", ")}`, "env not prepared": "environment not prepared yet", "unsupported language": "Lu has no recipe for this language yet" };
@@ -504,10 +514,19 @@ async function showDiff(root, c, now) {
   view.append(frag);
 }
 
+let timelineDraw = 0;
 async function drawTimeline() {
+  const mine = ++timelineDraw;
   const box = $("#timeline");
+  const fresh = el("div");
+  if (timeTab === "project") await drawProjectHistory(fresh);
+  else await drawChatHistory(fresh);
+  if (mine !== timelineDraw) return;
   box.textContent = "";
-  if (timeTab === "project") { await drawProjectHistory(box); return; }
+  box.append(...fresh.childNodes);
+}
+
+async function drawChatHistory(box) {
   if (!state.chat) {
     box.append(el("div", { class: "muted code-empty", text: "Open the code view from a conversation to see what its answers changed." }));
     return;
@@ -531,7 +550,7 @@ async function drawTimeline() {
         el("button", { class: "btn ghost code-cp-one", title: undoTip, onclick: () => restore(c, f.path) }, "Undo")));
     }
     card.append(el("button", { class: "btn", style: "margin-top:6px", title: `Put every file back as it was before ${by}`, onclick: () => restore(c, null) }, c.restore ? "Undo this restore" : "Undo this answer"));
-    if (!c.restore) card.append(el("div", { class: "faint", style: "font-size:11.5px;margin-top:4px", text: "To go back to a version instead, use Project history." }));
+    if (!c.restore) card.append(el("div", { class: "faint", style: "font-size:11.5px;margin-top:4px", text: "To go back to a saved version instead, use Save history." }));
     box.append(card);
   }
 }
@@ -591,6 +610,15 @@ window.addEventListener("storage", (e) => { if (e.key === "lu-theme") applyTheme
 showRoot(undefined);
 setChat(state.chat);
 drawSandbox();
-// Ask the main window which conversation is open (it answers with code-chat).
+// Which conversation is open in the main window: asked from Lu at start and
+// whenever this window comes to the front.
+async function syncChat() {
+  try {
+    const id = await call("open_chat_id");
+    if (id && id !== state.chat) setChat(id);
+  } catch {}
+}
+syncChat();
+window.addEventListener("focus", syncChat);
 if (!state.chat) T.event.emit("code-ask", null).catch(() => {});
 $("#refresh").addEventListener("click", () => { refreshTree(); drawProject(); drawTimeline(); });

@@ -1178,6 +1178,21 @@ fn save_pasted(app: State<App>, data: String, kind: String) -> R<String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
+/// The conversation open in the main window, so the Code window always
+/// knows it (window messages alone were missed when it opened late).
+static OPEN_CHAT: Mutex<Option<String>> = Mutex::new(None);
+
+#[tauri::command]
+fn set_open_chat(id: Option<String>) -> R<()> {
+    *OPEN_CHAT.lock().map_err(s)? = id;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_chat_id() -> R<Option<String>> {
+    Ok(OPEN_CHAT.lock().map_err(s)?.clone())
+}
+
 /// The paperclip in the message box: the Windows file picker. Async, so the
 /// dialog does not block Lu's window.
 #[tauri::command]
@@ -1867,6 +1882,8 @@ fn pipeline(app: &AppHandle, base: &Base, chat: Option<&str>, done: &results::Fi
     let crashed = crash::collect(&root, done.job_dir, done.command, done.output, done.exit_code, done.timed_out, since);
     if let Some(c) = &crashed {
         if let Some(f) = c.frames.iter().find(|f| f.project) {
+            // One entry per crash: the traceback parser found the same place.
+            r.problems.retain(|p| !(p.file == f.file && p.line == f.line && (p.source == "crash" || c.summary.contains(&p.message) || p.message.contains(&c.summary))));
             r.problems.insert(0, results::Problem { file: f.file.clone(), line: f.line, column: None, severity: results::Severity::Error, message: crash::plain(c), source: "crash", external: false, count: 1, caused: 0, stale: false });
         }
         let _ = base.results.log_crash(&root, c.kind.as_str(), c.language, &c.summary);
@@ -2002,17 +2019,19 @@ fn run_tests(handle: AppHandle, app: State<App>, chat: Option<String>, root: Str
     let root_p = PathBuf::from(&root);
     let profile = project_profile_of(base, &root_p);
     let c = profile.components.iter().find(|c| c.folder == folder && c.language == language).ok_or("That project part is no longer detected.")?;
-    if c.test.is_empty() {
-        return Err("No test command for this part. Set one with Change.".into());
+    // Run code (owner, 2026-11-30): the run command, or the tests when the
+    // project has no run command.
+    let (command, label) = if !c.run.is_empty() { (c.run.clone(), "Run the code") } else { (c.test.clone(), "Run the tests") };
+    if command.is_empty() {
+        return Err("Nothing to run for this part. Set a run or test command with Change.".into());
     }
     if let Some(ch) = &chat {
         if LIVE.lock().map_err(s)?.contains_key(ch) {
             return Err("Lu is answering in this conversation. Wait or stop it, then run the tests.".into());
         }
     }
-    let command = c.test.clone();
     let cwd = if folder.is_empty() { root_p.clone() } else { root_p.join(&folder) };
-    start_user_run(handle, base, chat, root, folder, cwd, command, "Run the tests")
+    start_user_run(handle, base, chat, root, folder, cwd, command, label)
 }
 
 /// Investigate a native crash (IDE-07 level 2): re-run the program under a
@@ -2255,7 +2274,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             library, new_chat, rename_chat, delete_chat, new_folder, rename_folder, delete_folder, move_chat, search_chats, chat_messages, trash, restore_chat, erase_chat, send_message, chat_live, stop_chat, answer_approval,
             model_status, load_model, unload_model, models, save_model_settings, rename_model, remove_model, delete_model, import_model, scan_models,
-            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, project_profile, project_set, project_checkpoints, checkpoint_restore, checkpoint_diff, checkpoint_pin, checkpoint_save, problems, set_automation, run_tests, stop_tests, investigate, crash_summary, save_pasted, pick_files, pasted_info, pasted_open, pasted_clear, sandbox_status, sandbox_create, sandbox_check, sandbox_repair, sandbox_install, sandbox_new_project, sandbox_use, sandbox_open, sandbox_backup, sandbox_delete, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
+            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, project_profile, project_set, project_checkpoints, checkpoint_restore, checkpoint_diff, checkpoint_pin, checkpoint_save, problems, set_automation, run_tests, stop_tests, investigate, crash_summary, save_pasted, pick_files, set_open_chat, open_chat_id, pasted_info, pasted_open, pasted_clear, sandbox_status, sandbox_create, sandbox_check, sandbox_repair, sandbox_install, sandbox_new_project, sandbox_use, sandbox_open, sandbox_backup, sandbox_delete, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
         ])
         .run(tauri::generate_context!())
         .expect("Lu failed to start");
