@@ -2115,10 +2115,47 @@ fn start_user_run(handle: AppHandle, base: &'static Base, chat: Option<String>, 
             }
             let _ = handle.emit("library-changed", ());
         }
-        let _ = handle.emit("test-run", json!({"id": rid, "root": root, "folder": folder, "state": state, "summary": summary}));
+        let _ = handle.emit("test-run", json!({"id": rid, "root": root, "folder": folder, "state": state, "summary": summary, "command": command, "label": label, "in_chat": chat.is_some()}));
         let _ = handle.emit("problems-changed", json!({"root": root}));
     });
     Ok(id)
+}
+
+/// Empty a project's problems list (the user's click).
+#[tauri::command]
+fn clear_problems(handle: AppHandle, app: State<App>, dir: String) -> R<()> {
+    app.base.results.clear_problems(Path::new(&dir))?;
+    let _ = handle.emit("problems-changed", json!({"root": dir}));
+    Ok(())
+}
+
+/// The command that runs one script file, by its kind.
+fn file_command(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let quoted = format!("\"{name}\"");
+    let in_sandbox = sandbox::route_for(path.parent()?).is_some();
+    Some(match path.extension()?.to_string_lossy().to_ascii_lowercase().as_str() {
+        "py" => format!("{} {quoted}", if in_sandbox { "python3" } else { "python" }),
+        "js" | "mjs" | "cjs" => format!("node {quoted}"),
+        "ps1" if !in_sandbox => format!("powershell -NoProfile -ExecutionPolicy Bypass -File {quoted}"),
+        "sh" if in_sandbox => format!("bash {quoted}"),
+        _ => return None,
+    })
+}
+
+/// Run the script open in the code view (the user's click), in its folder.
+#[tauri::command]
+fn run_file(handle: AppHandle, app: State<App>, chat: Option<String>, path: String) -> R<String> {
+    let p = PathBuf::from(&path);
+    let command = file_command(&p).ok_or("Lu does not know how to run this kind of file. Use Run code with a run command instead.")?;
+    let cwd = p.parent().ok_or("no folder")?.to_path_buf();
+    if let Some(ch) = &chat {
+        if LIVE.lock().map_err(s)?.contains_key(ch) {
+            return Err("Lu is answering in this conversation. Wait or stop it, then run the file.".into());
+        }
+    }
+    let root = project_root_for(app.base, &cwd).to_string_lossy().into_owned();
+    start_user_run(handle, app.base, chat, root, String::new(), cwd, command, "Run the file")
 }
 
 /// Stop a test run the user started.
@@ -2274,7 +2311,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             library, new_chat, rename_chat, delete_chat, new_folder, rename_folder, delete_folder, move_chat, search_chats, chat_messages, trash, restore_chat, erase_chat, send_message, chat_live, stop_chat, answer_approval,
             model_status, load_model, unload_model, models, save_model_settings, rename_model, remove_model, delete_model, import_model, scan_models,
-            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, project_profile, project_set, project_checkpoints, checkpoint_restore, checkpoint_diff, checkpoint_pin, checkpoint_save, problems, set_automation, run_tests, stop_tests, investigate, crash_summary, save_pasted, pick_files, set_open_chat, open_chat_id, pasted_info, pasted_open, pasted_clear, sandbox_status, sandbox_create, sandbox_check, sandbox_repair, sandbox_install, sandbox_new_project, sandbox_use, sandbox_open, sandbox_backup, sandbox_delete, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
+            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, project_profile, project_set, project_checkpoints, checkpoint_restore, checkpoint_diff, checkpoint_pin, checkpoint_save, problems, set_automation, run_tests, stop_tests, investigate, crash_summary, clear_problems, run_file, save_pasted, pick_files, set_open_chat, open_chat_id, pasted_info, pasted_open, pasted_clear, sandbox_status, sandbox_create, sandbox_check, sandbox_repair, sandbox_install, sandbox_new_project, sandbox_use, sandbox_open, sandbox_backup, sandbox_delete, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
         ])
         .run(tauri::generate_context!())
         .expect("Lu failed to start");

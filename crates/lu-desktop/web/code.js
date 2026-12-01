@@ -126,6 +126,7 @@ async function openFile(path, why) {
   $("#path").append(el("span", { class: "mono", text: f.path }));
   if (why) $("#path").append(el("span", { class: "code-why", text: why }));
   markTree(f.path);
+  $("#run-file").classList.toggle("hidden", !/\.(py|js|mjs|cjs|ps1|sh)$/i.test(f.path));
   await draw();
   if (same) $("#view").scrollTop = scroll;
   drawOutline();
@@ -323,6 +324,10 @@ on("sandbox-changed", () => drawSandbox());
 // What the last builds and test runs found, errors first. Click one to see
 // the code. Stale: the file changed since; a new run will check it again.
 let problemsOpen = true;
+// The last run started here (Run code, Run this file, Investigate): its
+// result is shown above the problems, with or without a conversation open.
+let lastRun = null;
+let lastRunOpen = true;
 let problemsDraw = 0;
 async function drawProblems() {
   // Redraws can overlap (a file changed while the project reloads): only
@@ -340,7 +345,20 @@ async function drawProblems() {
     el("b", { text: "Problems" }),
     el("span", { class: "faint", text: r.automation ? (list.length ? `${errors} error${errors === 1 ? "" : "s"}, ${warnings} warning${warnings === 1 ? "" : "s"}` : "none found by the last runs") : "IDE automation is off for this project" }),
     el("span", { class: "faint", style: "margin-left:auto", text: problemsOpen ? "▾" : "▸" }));
+  head.insertBefore(el("button", { class: "btn ghost code-cp-one", title: "Empty this list (the next run fills it again)", onclick: async (e) => {
+    e.stopPropagation();
+    try { await call("clear_problems", { dir: r.root }); lastRun = null; drawProblems(); } catch (err) { toast(String(err)); }
+  } }, "Clear"), head.lastChild);
   box.append(head);
+  if (problemsOpen && lastRun) {
+    const ok = lastRun.state === "pass";
+    const words = { pass: "finished without errors", fail: "failed", timeout: "ran out of time", cancelled: "was stopped", error: "could not start", running: "is running…" }[lastRun.state] || lastRun.state;
+    const block = el("div", { class: "code-lastrun" + (ok ? " ok" : "") },
+      el("div", { class: "code-lastrun-head", onclick: () => { lastRunOpen = !lastRunOpen; drawProblems(); } },
+        el("b", { text: `Last run ${words}` }), el("span", { class: "mono faint", text: lastRun.command || "" }), el("span", { class: "faint", style: "margin-left:auto", text: lastRunOpen ? "▾" : "▸" })));
+    if (lastRunOpen && lastRun.summary) block.append(el("pre", { class: "code-lastrun-out scroll", text: lastRun.summary }));
+    box.append(block);
+  }
   if (!problemsOpen || !list.length) return;
   const rows = el("div", { class: "scroll code-problems-list" });
   for (const p of list.slice(0, 300)) {
@@ -370,8 +388,14 @@ on("test-run", (ev) => {
   if (ev.state === "running") runs.set(key, ev.id);
   else {
     runs.delete(key);
-    toast(`The run ${ev.state === "pass" ? "finished without errors" : ev.state === "fail" ? "failed" : ev.state === "timeout" ? "ran out of time" : ev.state === "cancelled" ? "was stopped" : "could not start"}. ${ev.state === "error" ? ev.summary : "The result is in the conversation."}`, 6000);
+    lastRun = { state: ev.state, summary: ev.summary, command: ev.command };
+    lastRunOpen = true;
+    problemsOpen = true;
+    const words = { pass: "finished without errors", fail: "failed", timeout: "ran out of time", cancelled: "was stopped" }[ev.state] || "could not start";
+    toast(`The run ${words}. The result is under Last run${ev.in_chat ? " and in the conversation" : ""}.`, 6000);
   }
+  if (ev.state === "running") lastRun = { state: "running", summary: "", command: ev.command };
+  drawProblems();
   drawProject();
 });
 
@@ -622,3 +646,11 @@ syncChat();
 window.addEventListener("focus", syncChat);
 if (!state.chat) T.event.emit("code-ask", null).catch(() => {});
 $("#refresh").addEventListener("click", () => { refreshTree(); drawProject(); drawTimeline(); });
+
+// Run the script open in the view on its own (python, node, PowerShell;
+// shell scripts inside the sandbox).
+$("#run-file").addEventListener("click", async () => {
+  if (!state.file) return;
+  try { await call("run_file", { chat: state.chat, path: state.file.path }); toast("Running " + baseName(state.file.path) + "…"); }
+  catch (e) { toast(String(e), 6000); }
+});

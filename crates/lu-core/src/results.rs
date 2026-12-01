@@ -1232,6 +1232,9 @@ impl ResultStore {
                 }
             }
         }
+        // A crash belongs to the run that found it: every new run replaces
+        // the crash entries (a fixed program leaves none).
+        tx.execute("DELETE FROM problems WHERE root=?1 AND source='crash'", params![root_s]).map_err(|e| e.to_string())?;
         // Problems: a build replaces build problems; a full test run
         // replaces all test failures; a partial one only those it ran.
         let is_build = r.kind == "build" || r.build_failed || r.formats.iter().any(|f| matches!(*f, "rustc" | "cargo" | "compiler" | "cmake" | "linker"));
@@ -1360,6 +1363,12 @@ impl ResultStore {
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    }
+
+    /// Empty the problems list (the user's Clear).
+    pub fn clear_problems(&self, root: &Path) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "locked".to_string())?;
+        conn.execute("DELETE FROM problems WHERE root=?1", params![root.to_string_lossy()]).map_err(|e| e.to_string())
     }
 
     /// Files changed since the runs that found their problems: mark those

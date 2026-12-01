@@ -454,3 +454,8 @@ table.grid tr:hover td { background: var(--panel-2); }
 .manage-btn { margin: -2px 0 8px; width: 100%; justify-content: flex-start; font-size: 13px; }
 .attach-btn { flex: none; align-self: center; color: var(--muted); }
 .attach-btn:hover { color: inherit; }
+.code-lastrun { margin: 0 14px 8px; border: 1px solid var(--seam-strong); border-left: 3px solid var(--danger); border-radius: 8px; background: var(--panel-2); }
+.code-lastrun.ok { border-left-color: var(--ok); }
+.code-lastrun-head { display: flex; gap: 10px; align-items: baseline; padding: 6px 10px; cursor: pointer; font-size: 12.5px; }
+.code-lastrun-head .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.code-lastrun-out { margin: 0; padding: 6px 10px 8px; max-height: 220px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-word; border-top: 1px solid var(--seam); }
