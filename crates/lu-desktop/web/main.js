@@ -197,6 +197,18 @@ async function openChat(id) {
   drawTreeSelection();
   input.focus();
 }
+// The paperclip: pick files with the Windows file picker (they stay where
+// they are, like dropped files).
+$("#attach-btn").addEventListener("click", async () => {
+  let paths = [];
+  try { paths = await call("pick_files"); } catch (e) { toast(String(e)); return; }
+  if (!paths.length) return;
+  const list = attachments();
+  for (const p of paths) if (!list.includes(p)) list.push(p);
+  drawAttach();
+  input.focus();
+});
+
 // A pasted screenshot (or any pasted picture) becomes an attachment.
 input.addEventListener("paste", async (e) => {
   const pics = [...(e.clipboardData?.items || [])].filter((it) => it.kind === "file" && it.type.startsWith("image/"));
@@ -669,37 +681,81 @@ $("#model-pill").addEventListener("click", async (e) => {
 
 function webMediaAuto() { try { return localStorage.getItem("lu-web-media") !== "click"; } catch { return true; } }
 
-$("#settings").addEventListener("click", async (e) => {
-  const r = e.currentTarget.getBoundingClientRect();
-  const s = await call("app_settings");
-  const cur = themeChoice();
-  menu(r.left, r.top - 410, [
-    { label: (cur === "light" ? "● " : "") + "Day", run: () => setTheme("light") },
-    { label: (cur === "dark" ? "● " : "") + "Night", run: () => setTheme("dark") },
-    { label: (cur === "system" ? "● " : "") + "Follow Windows", run: () => setTheme("system") },
-    "-",
-    { label: (webMediaAuto() ? "● " : "") + "Show web pictures and videos at once", run: () => { try { localStorage.setItem("lu-web-media", webMediaAuto() ? "click" : "auto"); } catch {} toast(webMediaAuto() ? "Web pictures and videos now show at once." : "Web pictures and videos now wait for a click."); } },
-    "-",
-    { label: (s.loop_guard_tools ? "● " : "") + "Stop endless tool-call loops", run: () => call("set_loop_guard", { which: "tools", on: !s.loop_guard_tools }).then(() => toast(s.loop_guard_tools ? "Off: a model can repeat useless actions until you press Stop." : "On: Lu watches for progress and ends an answer that is going nowhere.", 6000)).catch((e) => toast(String(e))) },
-    { label: (s.loop_guard_tokens ? "● " : "") + "Stop endless token loops", run: () => call("set_loop_guard", { which: "tokens", on: !s.loop_guard_tokens }).then(() => toast(s.loop_guard_tokens ? "Off: a model can write the same text over and over until you press Stop." : "On: Lu cuts a reply that keeps repeating itself.", 6000)).catch((e) => toast(String(e))) },
-    "-",
-    { label: "Pasted pictures folder", run: () => call("pasted_open").catch((e) => toast(String(e))) },
-    { label: "Empty pasted pictures…", run: async () => {
-      let info;
-      try { info = await call("pasted_info"); } catch (e) { toast(String(e)); return; }
-      if (!info.count) { toast("There are no pasted pictures."); return; }
-      const ok = await confirmBox("Delete the pasted pictures?", `${info.count} picture${info.count === 1 ? "" : "s"} (${bytes(info.bytes)}) in ${info.path} are deleted for good. Messages that already went keep their text, but these pictures can no longer be opened from them, and a picture waiting in your message box is lost.`, "Delete");
-      if (!ok) return;
-      try { const r = await call("pasted_clear"); toast(`Deleted ${r.removed} picture${r.removed === 1 ? "" : "s"}, ${bytes(r.bytes)} freed.${r.left ? ` ${r.left} could not be deleted.` : ""}`); } catch (e) { toast(String(e)); }
-    } },
-    "-",
-    { label: "Diagnostics…", run: () => call("open_window", { kind: "diagnostics" }) },
-    { label: "Work folder…", run: async () => {
-      const p = await promptBox("Work folder", s.workspace, "Folder Lu may work in");
-      if (p) { try { await call("set_workspace", { path: p }); toast("Lu will work in " + p); } catch (err) { toast(String(err)); } }
-    } },
-  ]);
-});
+// ---------------------------------------------------------------- settings
+
+// Settings live in a pane with tabs (owner, 2026-11-30), not a menu.
+let settingsTab = "look";
+const pane = $("#settings-pane");
+function openSettings(tab) {
+  if (tab) settingsTab = tab;
+  pane.classList.remove("hidden");
+  drawSettings();
+}
+function closeSettings() { pane.classList.add("hidden"); input.focus(); }
+$("#settings").addEventListener("click", () => (pane.classList.contains("hidden") ? openSettings() : closeSettings()));
+$("#settings-close").addEventListener("click", closeSettings);
+addEventListener("keydown", (e) => { if (e.key === "Escape" && !pane.classList.contains("hidden")) { e.stopPropagation(); closeSettings(); } }, true);
+for (const b of document.querySelectorAll("#settings-tabs .subtab")) b.addEventListener("click", () => { settingsTab = b.dataset.t; drawSettings(); });
+
+// A setting row: a title, a line of help, and its control on the right.
+const row = (title, help, control) => el("div", { class: "set-row" }, el("div", { class: "set-text" }, el("div", { class: "set-title", text: title }), help ? el("div", { class: "set-help", text: help }) : null), control);
+const toggle = (on, change) => {
+  const input = el("input", { type: "checkbox", checked: on, onchange: (e) => change(e.target.checked) });
+  return el("label", { class: "switch" }, input, el("span"));
+};
+const section = (title) => el("div", { class: "set-section", text: title });
+
+async function drawSettings() {
+  for (const b of document.querySelectorAll("#settings-tabs .subtab")) b.classList.toggle("on", b.dataset.t === settingsTab);
+  const body = $("#settings-body");
+  body.textContent = "";
+  let s;
+  try { s = await call("app_settings"); } catch (e) { body.append(el("div", { class: "notice", text: String(e) })); return; }
+  if (settingsTab === "look") {
+    const cur = themeChoice();
+    body.append(section("Theme"));
+    const themes = el("div", { class: "seg" }, [["light", "Day"], ["dark", "Night"], ["system", "Follow Windows"]].map(([v, l]) =>
+      el("button", { class: "btn" + (cur === v ? " primary" : ""), onclick: () => { setTheme(v); drawSettings(); } }, l)));
+    body.append(themes);
+    body.append(section("Pictures, music and video"));
+    body.append(row("Show them in answers at once", "Off: web media waits for a click. They always appear after the answer is written.", toggle(webMediaAuto(), (on) => { try { localStorage.setItem("lu-web-media", on ? "auto" : "click"); } catch {} })));
+  } else if (settingsTab === "answers") {
+    body.append(section("Loops"));
+    body.append(row("Stop endless tool-call loops", "Lu watches whether an answer still finds something new. When it does not, Lu tells the model twice to change course, then ends the answer and says why. Off: a model can repeat useless actions until you press Stop.",
+      toggle(s.loop_guard_tools, (on) => call("set_loop_guard", { which: "tools", on }).catch((e) => toast(String(e))))));
+    body.append(row("Stop endless token loops", "Cuts a reply, or its thinking, that keeps repeating itself. Off: a model can write the same text over and over until you press Stop.",
+      toggle(s.loop_guard_tokens, (on) => call("set_loop_guard", { which: "tokens", on }).catch((e) => toast(String(e))))));
+    body.append(el("div", { class: "set-help", style: "margin-top:10px", text: "The Stop button and Esc always work, whatever these are set to." }));
+  } else if (settingsTab === "files") {
+    body.append(section("Work folder"));
+    body.append(row(s.workspace, "Where Lu works by default. Folders you name or drop in a message are allowed for that message.",
+      el("button", { class: "btn", onclick: async () => {
+        const p = await promptBox("Work folder", s.workspace, "Folder Lu may work in");
+        if (p) { try { await call("set_workspace", { path: p }); toast("Lu will work in " + p); drawSettings(); } catch (err) { toast(String(err)); } }
+      } }, "Change…")));
+    body.append(section("Folders Lu may always work in"));
+    if (!s.allowed?.length) body.append(el("div", { class: "set-help", text: "None yet. When Lu asks to work in a folder, “Always allow this folder” adds it here." }));
+    for (const f of s.allowed || []) {
+      body.append(row(f, null, el("button", { class: "btn ghost", onclick: async () => { try { await call("forget_folder", { path: f }); toast("Lu no longer works in " + f + " without asking."); drawSettings(); } catch (e) { toast(String(e)); } } }, "Forget")));
+    }
+    body.append(section("Pasted pictures"));
+    let info = { count: 0, bytes: 0, path: "" };
+    try { info = await call("pasted_info"); } catch {}
+    body.append(row(`${info.count} picture${info.count === 1 ? "" : "s"}, ${bytes(info.bytes)}`, info.path, el("div", { class: "set-buttons" },
+      el("button", { class: "btn", onclick: () => call("pasted_open").catch((e) => toast(String(e))) }, "Open folder"),
+      el("button", { class: "btn ghost", disabled: !info.count, onclick: async () => {
+        const ok = await confirmBox("Delete the pasted pictures?", `${info.count} picture${info.count === 1 ? "" : "s"} (${bytes(info.bytes)}) in ${info.path} are deleted for good. Messages that already went keep their text, but these pictures can no longer be opened from them, and a picture waiting in your message box is lost.`, "Delete");
+        if (!ok) return;
+        try { const r = await call("pasted_clear"); toast(`Deleted ${r.removed} picture${r.removed === 1 ? "" : "s"}, ${bytes(r.bytes)} freed.${r.left ? ` ${r.left} could not be deleted.` : ""}`); } catch (e) { toast(String(e)); }
+        drawSettings();
+      } }, "Empty…"))));
+  } else {
+    body.append(section("Checks"));
+    body.append(row("Diagnostics", "Check Lu's records, test its tools, and run speed and memory benchmarks.", el("button", { class: "btn", onclick: () => call("open_window", { kind: "diagnostics" }) }, "Open…")));
+    body.append(section("Where Lu keeps its data"));
+    body.append(row(s.data, "Conversations, models list, engines, checkpoints and the sandbox's files.", el("span")));
+  }
+}
 
 // ---------------------------------------------------------------- start
 

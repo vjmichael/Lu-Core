@@ -1178,6 +1178,14 @@ fn save_pasted(app: State<App>, data: String, kind: String) -> R<String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
+/// The paperclip in the message box: the Windows file picker. Async, so the
+/// dialog does not block Lu's window.
+#[tauri::command]
+async fn pick_files() -> R<Vec<String>> {
+    let picked = rfd::AsyncFileDialog::new().set_title("Attach files").pick_files().await;
+    Ok(picked.unwrap_or_default().into_iter().map(|f| f.path().to_string_lossy().into_owned()).collect())
+}
+
 /// The pictures saved in the pasted folder: (files, bytes).
 fn pasted_files(base: &Base) -> Vec<(PathBuf, u64)> {
     std::fs::read_dir(base.data.join("pasted"))
@@ -2247,7 +2255,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             library, new_chat, rename_chat, delete_chat, new_folder, rename_folder, delete_folder, move_chat, search_chats, chat_messages, trash, restore_chat, erase_chat, send_message, chat_live, stop_chat, answer_approval,
             model_status, load_model, unload_model, models, save_model_settings, rename_model, remove_model, delete_model, import_model, scan_models,
-            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, project_profile, project_set, project_checkpoints, checkpoint_restore, checkpoint_diff, checkpoint_pin, checkpoint_save, problems, set_automation, run_tests, stop_tests, investigate, crash_summary, save_pasted, pasted_info, pasted_open, pasted_clear, sandbox_status, sandbox_create, sandbox_check, sandbox_repair, sandbox_install, sandbox_new_project, sandbox_use, sandbox_open, sandbox_backup, sandbox_delete, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
+            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, project_profile, project_set, project_checkpoints, checkpoint_restore, checkpoint_diff, checkpoint_pin, checkpoint_save, problems, set_automation, run_tests, stop_tests, investigate, crash_summary, save_pasted, pick_files, pasted_info, pasted_open, pasted_clear, sandbox_status, sandbox_create, sandbox_check, sandbox_repair, sandbox_install, sandbox_new_project, sandbox_use, sandbox_open, sandbox_backup, sandbox_delete, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
         ])
         .run(tauri::generate_context!())
         .expect("Lu failed to start");
