@@ -240,8 +240,17 @@ function drawChoices(c) {
   return box;
 }
 
-export function renderReply(text, into) {
+// `streaming`: the answer is still being written. Pictures, music and
+// video wait for the end (owner, 2026-11-30), so the text does not jump
+// around while it streams; one quiet line says they are coming.
+export function renderReply(text, into, opts = {}) {
   into.textContent = "";
+  let waitNote = false;
+  const mediaLater = () => {
+    if (waitNote) return;
+    waitNote = true;
+    into.append(el("div", { class: "note-line media-later", text: "Pictures and videos appear when the answer is finished." }));
+  };
   const lines = text.split("\n");
   let i = 0, list = null, para = [];
   const flush = () => {
@@ -264,7 +273,7 @@ export function renderReply(text, into) {
         continue;
       }
       if (lang === "gallery") {
-        if (!closed) { into.append(el("div", { class: "chart chart-wait", text: "Putting pictures together…" })); continue; }
+        if (!closed || opts.streaming) { mediaLater(); continue; }
         try { into.append(drawGallery(parseGallery(code.join("\n")))); }
         catch (e) { into.append(el("div", { class: "note-line", text: `This gallery could not be shown: ${e.message}.` })); }
         continue;
@@ -326,6 +335,7 @@ export function renderReply(text, into) {
     const media = mediaLine(line);
     if (media) {
       flush(); list = null;
+      if (opts.streaming) { mediaLater(); i++; continue; }
       const items = [...media];
       into.append(items.length === 1 ? mediaItem(items[0]) : drawGallery({ title: "", layout: "row", columns: items.length, items }));
       i++;

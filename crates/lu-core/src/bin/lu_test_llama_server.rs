@@ -144,6 +144,15 @@ fn chat(s: &mut std::net::TcpStream, body: &[u8]) {
     };
     let text_chunk = |t: &str| serde_json::json!({"choices":[{"index":0,"delta":{"content":t},"finish_reason":null}]});
     let finish = |reason: &str| serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}],"timings":{"prompt_per_second":310.0,"predicted_per_second":42.5}});
+    // The last message carries pictures (content parts): say how many.
+    if let Some(parts) = last["content"].as_array() {
+        let n = parts.iter().filter(|p| p["type"] == "image_url").count();
+        if n > 0 && last["role"] == "user" && parts.iter().any(|p| p["text"].as_str().is_some_and(|t| t.contains("look_at_image"))) {
+            send(s, text_chunk(&format!("I SEE {n} IMAGES")));
+            send(s, finish("stop"));
+            return;
+        }
+    }
     let mut content = last["content"].as_str().unwrap_or("").to_owned();
     // "TOOL:a:{..} then TOOL:b:{..}": after the first result, call the second.
     let user = messages.iter().rev().find(|m| m["role"] == "user").and_then(|m| m["content"].as_str()).unwrap_or("").to_owned();

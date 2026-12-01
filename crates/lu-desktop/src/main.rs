@@ -592,6 +592,8 @@ fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, mode
     config.reasoning = reasoning_static(reasoning);
     config.images = images;
     config.context_tokens = model.settings.context;
+    // With an image file (mmproj) the model can open pictures itself.
+    config.vision = model.projector.is_some();
     // Loop protection: the two Settings switches (D8). Automatic (D12): a
     // stuck turn gets notices, then ends by itself; no pause, no click.
     config.tool_loop = ToolLoopMode::from_setting(switch_on(base, "loop_guard_tools"), false);
@@ -678,7 +680,7 @@ fn run_turn(app: &AppHandle, base: &'static Base, server: &mut LlamaServer, mode
     let results = move |done: &results::Finished, cwd: &Path, out: Option<&Path>| -> Option<String> { pipeline(&results_app, base, Some(&results_chat), done, cwd, out) };
     // IDE-07: the crash capture environment for each command.
     let run_env = move |cwd: &Path, timeout_s: u64, call_id: &str| capture_env_for(base, cwd, timeout_s, call_id);
-    let lp = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: Some(&base.environment), profile: None, config, cancel, approve: Some(&approve), results: Some(&results), web: None, links: Default::default(), before_batch: Some(&before_batch), run_env: Some(&run_env), batched: Default::default() };
+    let lp = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: Some(&base.environment), profile: None, config, cancel, approve: Some(&approve), results: Some(&results), web: None, links: Default::default(), looked_at: Default::default(), before_batch: Some(&before_batch), run_env: Some(&run_env), batched: Default::default() };
     let chat_id = chat.to_owned();
     if let Ok(mut l) = LIVE.lock() {
         l.insert(chat_id.clone(), String::new());
@@ -1174,6 +1176,51 @@ fn save_pasted(app: State<App>, data: String, kind: String) -> R<String> {
     let path = dir.join(format!("screenshot-{stamp}.{ext}"));
     std::fs::write(&path, &bytes).map_err(s)?;
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// The pictures saved in the pasted folder: (files, bytes).
+fn pasted_files(base: &Base) -> Vec<(PathBuf, u64)> {
+    std::fs::read_dir(base.data.join("pasted"))
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("screenshot-") && e.path().is_file())
+                .map(|e| (e.path(), e.metadata().map(|m| m.len()).unwrap_or(0)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// How many pasted pictures there are, how much space they take, and where.
+#[tauri::command]
+fn pasted_info(app: State<App>) -> R<Value> {
+    let files = pasted_files(app.base);
+    Ok(json!({"count": files.len(), "bytes": files.iter().map(|(_, b)| b).sum::<u64>(), "path": app.base.data.join("pasted").to_string_lossy()}))
+}
+
+/// Open the pasted folder in Explorer.
+#[tauri::command]
+fn pasted_open(app: State<App>) -> R<()> {
+    let dir = app.base.data.join("pasted");
+    std::fs::create_dir_all(&dir).map_err(s)?;
+    std::process::Command::new("explorer.exe").arg(&dir).spawn().map_err(s)?;
+    Ok(())
+}
+
+/// Delete every pasted picture (the user confirmed in the window). Only
+/// Lu's own screenshot files in that folder are touched.
+#[tauri::command]
+fn pasted_clear(app: State<App>) -> R<Value> {
+    let files = pasted_files(app.base);
+    app.base.instruction(&format!("Delete the {} pasted pictures", files.len()))?;
+    let mut removed = 0;
+    let mut freed = 0;
+    for (p, b) in &files {
+        if std::fs::remove_file(p).is_ok() {
+            removed += 1;
+            freed += b;
+        }
+    }
+    Ok(json!({"removed": removed, "bytes": freed, "left": files.len() - removed}))
 }
 
 // ---------------------------------------------------------------- commands: code view
@@ -2200,7 +2247,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             library, new_chat, rename_chat, delete_chat, new_folder, rename_folder, delete_folder, move_chat, search_chats, chat_messages, trash, restore_chat, erase_chat, send_message, chat_live, stop_chat, answer_approval,
             model_status, load_model, unload_model, models, save_model_settings, rename_model, remove_model, delete_model, import_model, scan_models,
-            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, project_profile, project_set, project_checkpoints, checkpoint_restore, checkpoint_diff, checkpoint_pin, checkpoint_save, problems, set_automation, run_tests, stop_tests, investigate, crash_summary, save_pasted, sandbox_status, sandbox_create, sandbox_check, sandbox_repair, sandbox_install, sandbox_new_project, sandbox_use, sandbox_open, sandbox_backup, sandbox_delete, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
+            hf_search, hf_recommended, hf_card, hf_files, hf_download, engines, install_engine, rollback_engine, app_settings, set_loop_guard, code_files, code_open, code_timeline, code_restore, code_point, project_profile, project_set, project_checkpoints, checkpoint_restore, checkpoint_diff, checkpoint_pin, checkpoint_save, problems, set_automation, run_tests, stop_tests, investigate, crash_summary, save_pasted, pasted_info, pasted_open, pasted_clear, sandbox_status, sandbox_create, sandbox_check, sandbox_repair, sandbox_install, sandbox_new_project, sandbox_use, sandbox_open, sandbox_backup, sandbox_delete, set_workspace, open_window, open_link, dx_check, dx_self_test, dx_benchmark, dx_export, transfers, download_history, clear_download_history, allow_folder, forget_folder
         ])
         .run(tauri::generate_context!())
         .expect("Lu failed to start");

@@ -129,6 +129,24 @@ impl Web {
         Ok(())
     }
 
+    /// Download a picture (at most 20 MB) for the model to look at: the
+    /// bytes and the media type. Only real pictures are accepted.
+    pub fn fetch_image(&self, url: &str) -> Result<(Vec<u8>, String), String> {
+        check_address(url, self.allow_local).map_err(|e| e.to_string())?;
+        let resp = self.agent.get(url).header("Accept", "image/*").call().map_err(|e| format!("the site did not answer ({e})"))?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status}"));
+        }
+        check_address(&resp.get_uri().to_string(), self.allow_local).map_err(|e| e.to_string())?;
+        let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if !matches!(ctype.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif" | "image/bmp") {
+            return Err(format!("not a picture Lu can show the model (the site sent {})", if ctype.is_empty() { "no type" } else { &ctype }));
+        }
+        let bytes = resp.into_body().with_config().limit(20 * 1024 * 1024).read_to_vec().map_err(|e| format!("the picture could not be read: {e}"))?;
+        Ok((bytes, ctype))
+    }
+
     fn get(&self, url: &str) -> Result<(String, String, String), WebError> {
         check_address(url, self.allow_local)?;
         let resp = self.agent.get(url).header("Accept", "text/html,text/plain;q=0.9,*/*;q=0.1").call().map_err(|e| WebError::Network(e.to_string()))?;

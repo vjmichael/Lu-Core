@@ -188,7 +188,7 @@ async function openChat(id) {
     for (const it of s.items) drawItem(s, it);
     s.body._raw = s.text;
     if (s.waiting) s.body.append(waitingNote());
-    else renderReply(s.text, s.body);
+    else renderReply(s.text, s.body, { streaming: true });
   }
   if (!list.length && !s) showEmpty();
   lockChoices(list.at(-1)?.role === "user");
@@ -486,7 +486,7 @@ on("chat-event", (ev) => {
   } else if (ev.type === "text") {
     s.text += ev.text;
     if (s.body) s.body._raw = s.text;
-    if (vis) { renderReply(s.text, s.body); scrollDown(); }
+    if (vis) { renderReply(s.text, s.body, { streaming: true }); scrollDown(); }
   } else if (ev.type === "note") {
     const it = { kind: "note", text: ev.text };
     s.items.push(it);
@@ -541,6 +541,8 @@ on("chat-event", (ev) => {
     if (ev.stopped) bits.push("Stopped: " + ev.stopped);
     if (ev.speed) bits.push(`${ev.speed.toFixed(1)} tokens/s`);
     if (vis && bits.length) s.body.parentElement.after(el("div", { class: "meta", text: bits.join(" · ") }));
+    // The text is complete: now the pictures, music and video.
+    if (vis && s.body) { renderReply(s.text, s.body); s.body._raw = s.text; }
     endStream(ev.chat);
   }
 });
@@ -671,7 +673,7 @@ $("#settings").addEventListener("click", async (e) => {
   const r = e.currentTarget.getBoundingClientRect();
   const s = await call("app_settings");
   const cur = themeChoice();
-  menu(r.left, r.top - 335, [
+  menu(r.left, r.top - 410, [
     { label: (cur === "light" ? "● " : "") + "Day", run: () => setTheme("light") },
     { label: (cur === "dark" ? "● " : "") + "Night", run: () => setTheme("dark") },
     { label: (cur === "system" ? "● " : "") + "Follow Windows", run: () => setTheme("system") },
@@ -680,6 +682,16 @@ $("#settings").addEventListener("click", async (e) => {
     "-",
     { label: (s.loop_guard_tools ? "● " : "") + "Stop endless tool-call loops", run: () => call("set_loop_guard", { which: "tools", on: !s.loop_guard_tools }).then(() => toast(s.loop_guard_tools ? "Off: a model can repeat useless actions until you press Stop." : "On: Lu watches for progress and ends an answer that is going nowhere.", 6000)).catch((e) => toast(String(e))) },
     { label: (s.loop_guard_tokens ? "● " : "") + "Stop endless token loops", run: () => call("set_loop_guard", { which: "tokens", on: !s.loop_guard_tokens }).then(() => toast(s.loop_guard_tokens ? "Off: a model can write the same text over and over until you press Stop." : "On: Lu cuts a reply that keeps repeating itself.", 6000)).catch((e) => toast(String(e))) },
+    "-",
+    { label: "Pasted pictures folder", run: () => call("pasted_open").catch((e) => toast(String(e))) },
+    { label: "Empty pasted pictures…", run: async () => {
+      let info;
+      try { info = await call("pasted_info"); } catch (e) { toast(String(e)); return; }
+      if (!info.count) { toast("There are no pasted pictures."); return; }
+      const ok = await confirmBox("Delete the pasted pictures?", `${info.count} picture${info.count === 1 ? "" : "s"} (${bytes(info.bytes)}) in ${info.path} are deleted for good. Messages that already went keep their text, but these pictures can no longer be opened from them, and a picture waiting in your message box is lost.`, "Delete");
+      if (!ok) return;
+      try { const r = await call("pasted_clear"); toast(`Deleted ${r.removed} picture${r.removed === 1 ? "" : "s"}, ${bytes(r.bytes)} freed.${r.left ? ` ${r.left} could not be deleted.` : ""}`); } catch (e) { toast(String(e)); }
+    } },
     "-",
     { label: "Diagnostics…", run: () => call("open_window", { kind: "diagnostics" }) },
     { label: "Work folder…", run: async () => {

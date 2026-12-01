@@ -56,7 +56,7 @@ macro_rules! lu {
         let work = $dir.join("work");
         let files = FileAccess::new(&rec, &snapshots, &gate, WorkingScope::new(std::slice::from_ref(&work)).unwrap(), SnapshotLimits::default());
         let runner = CommandRunner::new(&rec, &snapshots, &gate, SnapshotLimits::default(), &$dir.join("lu-data/runner")).unwrap();
-        let $chat = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: None, profile: None, config: ChatConfig::new(&work), cancel: Default::default(), approve: None, results: None, web: None, links: Default::default(), before_batch: None, run_env: None, batched: Default::default() };
+        let $chat = ChatLoop { recorder: &rec, files: &files, runner: &runner, environment: None, profile: None, config: ChatConfig::new(&work), cancel: Default::default(), approve: None, results: None, web: None, links: Default::default(), looked_at: Default::default(), before_batch: None, run_env: None, batched: Default::default() };
     };
 }
 
@@ -496,6 +496,27 @@ fn an_answer_with_no_links_is_not_checked() {
     let out = chat.turn(&mut e, "hello there", &mut |ev| if let ChatEvent::Replace { .. } = ev { replaced += 1 }).unwrap();
     assert_eq!(replaced, 0);
     assert!(!out.answer.contains("could not confirm"));
+    let _ = book;
+    let _ = e.unload();
+}
+
+
+#[test]
+fn a_model_that_can_see_opens_a_picture_itself() {
+    let dir = base("look");
+    // A real 1x1 PNG.
+    let png: [u8; 67] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 10, 73, 68, 65, 84, 120, 156, 99, 0, 1, 0, 0, 5, 0, 1, 13, 10, 45, 180, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+    fs::write(dir.join("work/pic.png"), png).unwrap();
+    let mut e = engine(&dir);
+    lu!(dir, chat, book);
+    let mut config = ChatConfig::new(&dir.join("work"));
+    config.vision = true;
+    let chat = ChatLoop { config, ..chat };
+    let out = chat.turn(&mut e, r#"TOOL:look_at_image:{"source":"pic.png"}"#, &mut |_| {}).unwrap();
+    assert!(out.answer.contains("I SEE 1 IMAGES"), "{}", out.answer);
+    // An invented web address is never opened.
+    let out = chat.turn(&mut e, r#"TOOL:look_at_image:{"source":"https://made-up.example/x.png"}"#, &mut |_| {}).unwrap();
+    assert!(out.answer.contains("only pictures from a page"), "{}", out.answer);
     let _ = book;
     let _ = e.unload();
 }
