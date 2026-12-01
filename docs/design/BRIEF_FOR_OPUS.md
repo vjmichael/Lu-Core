@@ -90,7 +90,7 @@ The owner runs you in the Claude desktop app's Code tab on their Windows PC, in 
 - **Built in, not external.** The basic tools run inside Lu. No MCP server, no Docker and no mandatory sandbox. Windows is the primary platform, and the code must also build and pass its tests on Linux.
 - **Complete, not minimal.** The owner wants full implementations. If something cannot be completed, say what is missing rather than shipping a skeleton.
 - **Independence.** Lu core must not depend on NVP, Lu IDE or Cognitum.
-  - Owner decision 2026-11-30: the IDE gets a window inside Lu (not a separate plug-in app). Per Lu-IDE `OWNER_ANSWERS_2026-11-30.md` IDE-02 Q1, the IDE's engine (sandbox, tests, checkpoints, crash capture) runs as a separate Windows process reached by named pipe. Lu core still builds and runs without it; the window shows "IDE not connected" when the process is absent.
+  - Owner decisions 2026-11-30: the IDE gets a window inside Lu (the Code window), not a separate plug-in app (Lu-IDE D9). The IDE services (project detection, test pipeline, checkpoints, crash capture, WSL2 sandbox) stay IN PROCESS as Lu-Core modules (`code.rs`, `project.rs`, `results.rs`, `checkpoints.rs`, `crash.rs`, `sandbox.rs`), with no separate process or named pipe (Lu-IDE D11, replacing the earlier answer to IDE-02 Q1). So Lu core now contains the IDE code; this is the owner's accepted exception to the rule above for Lu IDE only. Lu core must still not depend on NVP or Cognitum.
 - **Secrets stay out.** Never commit keys, tokens or credentials.
 
 ## Defaults for open questions
